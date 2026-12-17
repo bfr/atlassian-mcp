@@ -8,6 +8,7 @@
   "files": ["server.mjs", "src/", ".env.example", "README.md", "LICENSE"],
   "scripts": {
     "start": "node server.mjs",
+    "check": "node scripts/check.mjs",
     "test": "node --test \"test/*.test.mjs\""
   },
   "engines": { "node": ">=22" },

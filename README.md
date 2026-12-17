@@ -75,6 +75,19 @@ If settings are missing the server still starts. Tools then answer with a messag
 
 ## Use
 
+### Easiest: let Claude set it up
+
+```bash
+git clone https://github.com/bfr/atlassian-mcp.git
+cd atlassian-mcp
+claude               # Claude Code (Codex works too)
+```
+
+Then type **`help me set this up`**. Claude follows this repo's `CLAUDE.md`: it checks Node and the dependencies, has you
+paste your Atlassian email, token and site into `.env` in your own editor (never in the chat), asks whether the AI may
+make changes, checks the connection with `npm run check`, and connects the MCP to the AI client you use
+(Claude Code, Claude Desktop, Cursor, VS Code or Codex). Or do it by hand:
+
 ### 1. Install and configure
 
 ```bash
@@ -82,6 +95,7 @@ git clone https://github.com/bfr/atlassian-mcp.git
 cd atlassian-mcp
 npm install          # Node 22+
 cp .env.example .env # then fill in your email, token and site
+npm run check        # ✓ The Atlassian connection works
 ```
 
 Keep the token in this `.env` file: the server reads the `.env` next to `server.mjs` wherever it is started from,
@@ -144,6 +158,7 @@ npm test
 
 ```
 server.mjs            entry point: config → tools → stdio
+scripts/check.mjs     npm run check: starts the server and calls atlassian_whoami (real connection test)
 src/config.mjs        reads and validates environment variables
 src/http.mjs          the only HTTP code: auth, timeout, retries, safe errors
 src/tool.mjs          input schemas + wrapper that registers a tool (config check, errors, output limit)
