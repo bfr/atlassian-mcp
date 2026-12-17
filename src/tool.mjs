@@ -33,7 +33,11 @@ export const limit = (def, max) => z.coerce.number().int().min(1).max(max).defau
 
 // ─────────────── registration ───────────────
 
-const ok = (text) => ({ content: [{ type: 'text', text: clip(text, MAX_OUTPUT_CHARS) }] });
+/** A handler returns text, or { text, data } where data (a plain object) becomes structuredContent for programs. */
+const ok = (out) => {
+  const { text, data } = typeof out === 'string' ? { text: out } : out;
+  return { content: [{ type: 'text', text: clip(text, MAX_OUTPUT_CHARS) }], ...(data ? { structuredContent: data } : {}) };
+};
 const fail = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
 /**
@@ -41,7 +45,7 @@ const fail = (text) => ({ content: [{ type: 'text', text }], isError: true });
  * config checks, error handling and output limits. Write tools are only registered when allowed.
  *
  * spec: { title, description, input (zod shape), write?: boolean, destructive?: boolean, needs?: 'jira'|'confluence' }
- * handler: async (args) => string
+ * handler: async (args) => string | { text: string, data: object }
  */
 export function toolRegistrar(server, config, { log = () => {} } = {}) {
   const registered = [];

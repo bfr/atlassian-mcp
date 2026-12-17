@@ -25,8 +25,12 @@ export function registerAgileTools(tool, http, config, jira) {
   }, async ({ project_key, name, max_results }) => {
     const d = await http.get('/rest/agile/1.0/board', { projectKeyOrId: project_key, name, maxResults: max_results });
     const vals = d?.values || [];
-    if (!vals.length) return 'No boards found.';
-    return [`${vals.length} board(s):`, ...vals.map((b) => `- id ${b.id}: ${b.name} (${b.type}${b.location?.projectKey ? `, project ${b.location.projectKey}` : ''})`)].join('\n');
+    const boards = vals.map((b) => ({ id: b.id, name: b.name, type: b.type, projectKey: b.location?.projectKey || null, projectName: b.location?.projectName || null }));
+    if (!vals.length) return { text: 'No boards found.', data: { boards } };
+    return {
+      text: [`${vals.length} board(s):`, ...boards.map((b) => `- id ${b.id}: ${b.name} (${b.type}${b.projectKey ? `, project ${b.projectKey}` : ''})`)].join('\n'),
+      data: { boards },
+    };
   });
 
   tool('jira_list_sprints', {

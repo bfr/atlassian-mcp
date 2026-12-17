@@ -56,6 +56,16 @@ export function createJira(http, config) {
     return `- **${issue.key}** [${f.status?.name || '?'}] ${f.summary || ''}\n  ${bits.join(' | ')}\n  ${browse(issue.key)}`;
   }
 
+  /** Plain data for programs (structuredContent). */
+  const issueData = (issue, spFields = []) => {
+    const f = issue.fields || {};
+    return {
+      key: issue.key, summary: f.summary ?? null, status: f.status?.name ?? null, statusCategory: f.status ? statusCategory(f) : null,
+      type: f.issuetype?.name ?? null, assignee: f.assignee?.displayName ?? null, storyPoints: storyPoints(f, spFields),
+      url: browse(issue.key),
+    };
+  };
+
   /** One short line, for long ranked lists. */
   function shortLine(issue, spFields, prefix = '-', { showParent = true } = {}) {
     const f = issue.fields || {};
@@ -129,11 +139,11 @@ export function createJira(http, config) {
 
   const LIST_FIELDS = ['summary', 'status', 'issuetype', 'assignee', 'priority', 'parent', 'labels', 'updated'];
 
-  return { browse, storyPointFields, storyPoints, issueLine, shortLine, summarize, searchAll, agileIssues, board, boardScopeJql, LIST_FIELDS };
+  return { browse, storyPointFields, storyPoints, issueLine, issueData, shortLine, summarize, searchAll, agileIssues, board, boardScopeJql, LIST_FIELDS };
 }
 
 export function registerJiraTools(tool, http, config, jira) {
-  const { browse, storyPointFields, storyPoints, issueLine, LIST_FIELDS } = jira;
+  const { browse, storyPointFields, storyPoints, issueLine, issueData, searchAll, LIST_FIELDS } = jira;
 
   tool('atlassian_whoami', {
     title: 'Check Atlassian connection',
@@ -160,12 +170,12 @@ export function registerJiraTools(tool, http, config, jira) {
       jql, maxResults: max_results, fields: [...LIST_FIELDS, ...spFields], nextPageToken: next_page_token || undefined,
     }, { idempotent: true });
     const issues = data?.issues || [];
-    if (!issues.length) return 'No issues match this query.';
+    const more = !!data?.nextPageToken && data?.isLast === false;
+    const structured = { issues: issues.map((i) => issueData(i, spFields)), nextPageToken: more ? data.nextPageToken : null };
+    if (!issues.length) return { text: 'No issues match this query.', data: structured };
     const lines = [`${issues.length} issue(s):`, ...issues.map((i) => issueLine(i, spFields))];
-    if (data.nextPageToken && data.isLast === false) {
-      lines.push(`\nMore results exist. To get them, call jira_search again with next_page_token="${data.nextPageToken}".`);
-    }
-    return lines.join('\n');
+    if (more) lines.push(`\nMore results exist. To get them, call jira_search again with next_page_token="${data.nextPageToken}".`);
+    return { text: lines.join('\n'), data: structured };
   });
 
   tool('jira_get_issue', {
@@ -222,6 +232,53 @@ export function registerJiraTools(tool, http, config, jira) {
     const vals = d?.values || [];
     if (!vals.length) return 'No projects found.';
     return [`${vals.length} of ${d.total ?? vals.length} project(s):`, ...vals.map((p) => `- ${p.key}: ${p.name}${p.projectTypeKey ? ` (${p.projectTypeKey})` : ''}`)].join('\n');
+  });
+
+  tool('jira_find_issues', {
+    title: 'Find issues by key or words',
+    description: 'Quick lookup when the user doesn\'t know the exact key: matches key prefixes ("ABC-12"), bare numbers within a project ("1234"), '
+      + 'and words in the title. With an empty query, returns the user\'s recently viewed issues. For complex conditions use jira_search.',
+    input: {
+      query: z.string().trim().max(200).default('').describe('Key, number or words from the title (empty = recently viewed)'),
+      project_key: projectKey.optional().describe('Only this project (recommended for bare numbers)'),
+      max_results: limit(15, 50),
+    },
+  }, async ({ query, project_key, max_results }) => {
+    const P = project_key?.toUpperCase();
+    // P is validated by the projectKey schema, so it is safe inside JQL.
+    const scope = P ? `project = ${P}` : 'project is not EMPTY';
+    const picked = await http.get('/rest/api/3/issue/picker', { query, currentJQL: scope, showSubTasks: true });
+    const sections = picked?.sections || [];
+    const fromSearch = sections.filter((s) => s.id === 'cs').flatMap((s) => s.issues || []);
+    const fromHistory = sections.filter((s) => s.id !== 'cs').flatMap((s) => s.issues || []);
+    const seen = new Set();
+    // With a query, both sections only contain matches; recently viewed ones first.
+    let keys = [...fromHistory, ...(query ? fromSearch : [])]
+      .map((i) => i.key).filter((k) => /^[A-Z][A-Z0-9_]*-\d+$/.test(k || '') && !seen.has(k) && seen.add(k)).slice(0, max_results);
+    let how = query ? 'matches' : 'recently viewed';
+    const exact = keys.indexOf(query.toUpperCase());
+    if (exact > 0) keys.unshift(...keys.splice(exact, 1)); // an exact key match always comes first
+
+    // The picker matches the title as one phrase; for several words fall back to Jira's text search.
+    const words = query.replace(/[+\-&|!(){}[\]^~*?\\:"/]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!keys.length && words && !/^[A-Za-z][A-Za-z0-9_]*-\d*$/.test(query)) {
+      // Every word must appear in the title; words of 2+ letters also match as a prefix ("hakuv" -> "hakuvahti").
+      const terms = words.split(' ').map((w) => `summary ~ ${jqlString(w.length >= 2 ? `${w}*` : w)}`).join(' AND ');
+      const r = await searchAll(`${scope} AND ${terms} ORDER BY updated DESC`, ['summary'], { max: max_results });
+      keys = r.issues.map((i) => i.key);
+      how = 'text search';
+    }
+    if (!keys.length) return { text: query ? `No issues found for "${query}"${P ? ` in ${P}` : ''}.` : 'No recently viewed issues.', data: { issues: [] } };
+
+    // One more request for status/assignee, keeping the picker's order.
+    const spFields = await storyPointFields();
+    const { issues } = await searchAll(`key in (${keys.join(', ')})`, [...LIST_FIELDS, ...spFields], { max: keys.length });
+    const byKey = new Map(issues.map((i) => [i.key, i]));
+    const ordered = keys.map((k) => byKey.get(k)).filter(Boolean);
+    return {
+      text: [`${ordered.length} issue(s) (${how}${P ? `, project ${P}` : ''}):`, ...ordered.map((i) => issueLine(i, spFields))].join('\n'),
+      data: { issues: ordered.map((i) => issueData(i, spFields)), source: how },
+    };
   });
 
   tool('jira_find_user', {

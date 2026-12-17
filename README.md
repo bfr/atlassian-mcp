@@ -15,6 +15,7 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 |---|---|
 | `atlassian_whoami` | Check the connection: which account and site are used |
 | `jira_search` | Search issues with JQL (paged) |
+| `jira_find_issues` | Quick lookup by key prefix, bare number or title words; empty query = recently viewed |
 | `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments |
 | `jira_list_projects` | Projects you can see |
 | `jira_find_user` | Find people by name, to get the account id that JQL needs |
@@ -36,6 +37,11 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 | `jira_transition_issue` | Change an issue's status |
 | `confluence_create_page` | Create a page |
 | `confluence_update_page` | Append to or replace a page; refuses if the page changed since you read it |
+
+**Structured results for programs:** `jira_search`, `jira_find_issues` and `jira_list_boards` also return `structuredContent`
+(besides the text for the model), so an app can build pickers and lists without parsing text:
+`{ issues: [{ key, summary, status, statusCategory, type, assignee, storyPoints, url }], nextPageToken?, source? }` and
+`{ boards: [{ id, name, type, projectKey, projectName }] }`. A tool handler returns either text or `{ text, data }`.
 
 `jira_sprint_history` uses the same data as Jira's Velocity Chart. That endpoint (`/rest/greenhopper/1.0/rapid/charts/velocity`)
 is what Jira's own UI uses but is not part of the documented REST API, so it could change; the tool reports failures instead of guessing.

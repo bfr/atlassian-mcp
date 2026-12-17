@@ -237,6 +237,60 @@ test('Kanban boards: backlog skips sprints, recent changes uses the board filter
   assert.match(r.text, /No changes in board Flow in the last 24 hours/);
 });
 
+test('jira_find_issues uses the issue picker, keeps its order, and returns structured data', async () => {
+  const calls2 = [];
+  const { client, calls } = await connect(SP_ENV, {
+    'GET /rest/api/3/issue/picker': { sections: [{ id: 'hs', issues: [{ key: 'ABC-9' }] }, { id: 'cs', issues: [{ key: 'ABC-1' }, { key: 'ABC-9' }, { key: '<b>bad' }] }] },
+    'POST /rest/api/3/search/jql': (u, init) => {
+      calls2.push(JSON.parse(init.body).jql);
+      return { isLast: true, issues: [issue('ABC-1', 'To Do', 1, { assignee: { displayName: 'Maija' } }), issue('ABC-9', 'Done', 2)] };
+    },
+  });
+  const r = await client.callTool({ name: 'jira_find_issues', arguments: { query: 'login', project_key: 'abc' } });
+  assert.equal(r.isError, undefined);
+  assert.deepEqual(calls[0].query, { query: 'login', currentJQL: 'project = ABC', showSubTasks: 'true' });
+  assert.equal(calls2[0], 'key in (ABC-9, ABC-1)');
+  assert.deepEqual(r.structuredContent.issues.map((i) => i.key), ['ABC-9', 'ABC-1']);
+  assert.deepEqual(r.structuredContent.issues[1], {
+    key: 'ABC-1', summary: 'ABC-1', status: 'To Do', statusCategory: 'new', type: null, assignee: 'Maija', storyPoints: 1,
+    url: 'https://example.atlassian.net/browse/ABC-1',
+  });
+  assert.match(r.content[0].text, /2 issue\(s\) \(matches, project ABC\)/);
+  const { client: c2 } = await connect(SP_ENV, {
+    'GET /rest/api/3/issue/picker': { sections: [{ id: 'hs', issues: [{ key: 'ABC-10' }] }, { id: 'cs', issues: [{ key: 'ABC-1' }] }] },
+    'POST /rest/api/3/search/jql': { isLast: true, issues: [issue('ABC-1', 'To Do', 1), issue('ABC-10', 'To Do', 1)] },
+  });
+  const ex = await c2.callTool({ name: 'jira_find_issues', arguments: { query: 'abc-1' } });
+  assert.deepEqual(ex.structuredContent.issues.map((i) => i.key), ['ABC-1', 'ABC-10'], 'exact key first');
+});
+
+test('jira_find_issues falls back to text search for several words', async () => {
+  const jqls = [];
+  const { client } = await connect(ENV, {
+    'GET /rest/api/3/issue/picker': { sections: [{ id: 'hs', issues: [] }, { id: 'cs', issues: [] }] },
+    'POST /rest/api/3/search/jql': (u, init) => {
+      jqls.push(JSON.parse(init.body).jql);
+      return { isLast: true, issues: [{ key: 'X-1', fields: { summary: 'Search alerts NPS' } }] };
+    },
+  });
+  const r = await client.callTool({ name: 'jira_find_issues', arguments: { query: 'alerts "nps" (x)' } });
+  assert.equal(jqls[0], 'project is not EMPTY AND summary ~ "alerts*" AND summary ~ "nps*" AND summary ~ "x" ORDER BY updated DESC');
+  assert.equal(r.structuredContent.source, 'text search');
+  assert.equal(r.structuredContent.issues[0].key, 'X-1');
+});
+
+test('jira_search and jira_list_boards also return structured data', async () => {
+  const { client } = await connect(ENV, {
+    'POST /rest/api/3/search/jql': { isLast: false, nextPageToken: 't2', issues: [{ key: 'A-1', fields: { summary: 'One', status: { name: 'Done', statusCategory: { key: 'done' } } } }] },
+    'GET /rest/agile/1.0/board': { values: [{ id: 3, name: 'Team', type: 'scrum', location: { projectKey: 'A', projectName: 'Alpha' } }] },
+  });
+  const s = await client.callTool({ name: 'jira_search', arguments: { jql: 'project = A' } });
+  assert.equal(s.structuredContent.nextPageToken, 't2');
+  assert.equal(s.structuredContent.issues[0].statusCategory, 'done');
+  const b = await client.callTool({ name: 'jira_list_boards', arguments: {} });
+  assert.deepEqual(b.structuredContent.boards, [{ id: 3, name: 'Team', type: 'scrum', projectKey: 'A', projectName: 'Alpha' }]);
+});
+
 test('jira_recent_changes needs a scope', async () => {
   const { call } = await connect(ENV, {});
   const r = await call('jira_recent_changes', {});
