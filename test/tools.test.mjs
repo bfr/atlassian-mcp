@@ -19,6 +19,7 @@ async function connect(env, routes) {
     const handler = routes[key];
     if (!handler) return new Response(JSON.stringify({ errorMessages: [`no route ${key}`] }), { status: 404 });
     const out = typeof handler === 'function' ? handler(u, init) : handler;
+    if (out?.__status) return new Response(JSON.stringify(out.body ?? {}), { status: out.__status }); // simulate Jira errors
     return new Response(JSON.stringify(out), { status: 200 });
   };
   const { server } = createServer(env, { fetchImpl, sleep: async () => {}, log: () => {} });
@@ -108,18 +109,174 @@ test('Atlassian errors come back as tool errors', async () => {
   assert.match(r.text, /Jira error 404/);
 });
 
-test('jira_get_sprint pages through issues and sums story points by status', async () => {
-  const issue = (k, s, sp) => ({ key: k, fields: { summary: k, status: { name: s }, customfield_1: sp } });
-  const { call } = await connect({ ...ENV, JIRA_STORY_POINTS_FIELD: 'customfield_1' }, {
+const CAT = { Done: 'done', 'In Progress': 'indeterminate', 'To Do': 'new' };
+const issue = (k, s, sp, extra = {}) => ({ key: k, fields: { summary: k, status: { name: s, statusCategory: { key: CAT[s] || 'new' } }, customfield_1: sp, ...extra } });
+const SP_ENV = { ...ENV, JIRA_STORY_POINTS_FIELD: 'customfield_1' };
+
+test('jira_get_sprint pages through issues and sums story points by category and status', async () => {
+  const { call } = await connect(SP_ENV, {
     'GET /rest/agile/1.0/sprint/42': { name: 'Sprint 42', state: 'active', startDate: '2026-01-01T00:00:00Z', endDate: '2026-01-14T00:00:00Z', goal: 'Ship it' },
     'GET /rest/agile/1.0/sprint/42/issue': (u) => (u.searchParams.get('startAt') === '0'
       ? { total: 3, issues: [issue('A-1', 'Done', 3), issue('A-2', 'Done', 2)] }
       : { total: 3, issues: [issue('A-3', 'To Do', 1)] }),
   });
   const r = await call('jira_get_sprint', { sprint_id: 42 });
-  assert.match(r.text, /3 issue\(s\), 6 story points/);
-  assert.match(r.text, /- Done: 2 issue\(s\), 5 SP/);
+  assert.match(r.text, /Summary: 3 issue\(s\), 6 SP/);
+  assert.match(r.text, /- Done: 2 issue\(s\) \(67%\), 5 SP \(83%\)/);
+  assert.match(r.text, /- To do: 1 issue\(s\) \(33%\), 1 SP/);
   assert.match(r.text, /Goal: Ship it/);
+});
+
+test('jira_get_backlog lists future sprints then backlog in rank order, with a label filter', async () => {
+  const { call, calls } = await connect(SP_ENV, {
+    'GET /rest/agile/1.0/board/7': { id: 7, name: 'Team', type: 'scrum' },
+    'GET /rest/agile/1.0/board/7/sprint': { values: [{ id: 50, name: 'Next', startDate: '2026-02-01T00:00:00Z' }] },
+    'GET /rest/agile/1.0/sprint/50/issue': { total: 1, issues: [issue('A-9', 'To Do', 2)] },
+    'GET /rest/agile/1.0/board/7/backlog': { total: 2, issues: [issue('A-1', 'To Do', 3), issue('A-2', 'To Do', null)] },
+  });
+  const r = await call('jira_get_backlog', { board_id: '7', label: 'Refinement', jql: 'issuetype = Bug ORDER BY created' });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /## Future sprint: Next \(id 50, starts 2026-02-01\) - 1 issue\(s\), 2 SP/);
+  assert.match(r.text, /1\. A-9 \[To Do\]/);
+  assert.match(r.text, /## Backlog - 2 issue\(s\), 3 SP \(1 without estimate\)/);
+  assert.match(r.text, /3\. A-2 \[To Do\]/);
+  const backlogCall = calls.find((c) => c.path.endsWith('/backlog'));
+  assert.equal(backlogCall.query.jql, 'statusCategory != Done AND labels = "Refinement" AND (issuetype = Bug)');
+});
+
+test('jira_sprint_history uses velocity data, newest first, with averages', async () => {
+  const { call } = await connect(ENV, {
+    'GET /rest/greenhopper/1.0/rapid/charts/velocity': {
+      sprints: [{ id: 3, name: 'S3', state: 'CLOSED' }, { id: 2, name: 'S2', state: 'CLOSED' }, { id: 1, name: 'S1', state: 'CLOSED' }, { id: 4, name: 'S4', state: 'ACTIVE' }],
+      velocityStatEntries: { 1: { estimated: { value: 20 }, completed: { value: 10 } }, 2: { estimated: { value: 20 }, completed: { value: 20 } }, 3: { estimated: { value: 30 }, completed: { value: 30 } } },
+    },
+    'GET /rest/agile/1.0/sprint/3': { startDate: '2026-03-01T00:00:00Z', endDate: '2026-03-14T00:00:00Z' },
+    'GET /rest/agile/1.0/sprint/2': { startDate: '2026-02-01T00:00:00Z', endDate: '2026-02-14T00:00:00Z' },
+  });
+  const r = await call('jira_sprint_history', { board_id: 9 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /\| S3 \| 2026-03-01 -> 2026-03-14 \| 30 \| 30 \| 100% \|\n\| S2 .*\n\| S1 \| - \| 20 \| 10 \| 50% \|/);
+  assert.match(r.text, /Average completed, last 3: 20 \(range 10-30\)/);
+  assert.match(r.text, /Average completed \/ committed: 83%/);
+  assert.match(r.text, /about 20 points/);
+  assert.ok(!r.text.includes('S4'));
+});
+
+test('jira_sprint_history explains when a board has no velocity data', async () => {
+  const { call } = await connect(ENV, {});
+  const r = await call('jira_sprint_history', { board_id: 9 });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /only for Scrum boards/);
+});
+
+test('jira_recent_changes reports changes inside the window only, from a board\'s active sprint', async () => {
+  const now = Date.now();
+  const iso = (hoursAgo) => new Date(now - hoursAgo * 3600e3).toISOString().replace('Z', '+0000');
+  let searchBody;
+  const { call } = await connect(ENV, {
+    'GET /rest/agile/1.0/board/5': { id: 5, name: 'Team', type: 'scrum' },
+    'GET /rest/agile/1.0/board/5/sprint': { values: [{ id: 77, name: 'Sprint 77' }] },
+    'POST /rest/api/3/search/jql': (u, init) => {
+      searchBody = JSON.parse(init.body);
+      return { isLast: true, issues: [
+        { key: 'A-1', fields: { summary: 'Login', status: { name: 'Done', statusCategory: { key: 'done' } }, assignee: { displayName: 'Maija' }, created: iso(100),
+          comment: { comments: [{ created: iso(2), author: { displayName: 'Matti' }, body: 'Merged' }, { created: iso(100), author: { displayName: 'Old' }, body: 'old' }] } },
+          changelog: { histories: [
+            { created: iso(3), author: { displayName: 'Maija' }, items: [{ field: 'status', fromString: 'In Progress', toString: 'Done' }, { field: 'Rank', toString: 'x' }] },
+            { created: iso(80), author: { displayName: 'Old' }, items: [{ field: 'status', fromString: 'To Do', toString: 'In Progress' }] },
+          ] } },
+        { key: 'A-2', fields: { summary: 'New one', status: { name: 'To Do' }, reporter: { displayName: 'Liisa' }, created: iso(1) },
+          changelog: { histories: [{ created: iso(1), author: { displayName: 'Liisa' }, items: [{ field: 'Flagged', toString: 'Impediment' }, { field: 'description', toString: 'long secret text' }] }] } },
+        { key: 'A-3', fields: { summary: 'Reranked', status: { name: 'To Do' }, created: iso(200) },
+          changelog: { histories: [{ created: iso(1), items: [{ field: 'Rank', toString: 'x' }] }] } },
+      ] };
+    },
+  });
+  const r = await call('jira_recent_changes', { board_id: 5, hours: 24 });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(searchBody.jql, 'sprint in (77) AND updated >= "-24h" ORDER BY updated DESC');
+  assert.equal(searchBody.expand, 'changelog');
+  assert.match(r.text, /2 issue\(s\) with changes: 1 new, 1 status change\(s\) \(1 now done\), 0 assignment\(s\), 1 flagged, 0 unflagged, 1 comment\(s\)/);
+  assert.match(r.text, /Maija: status In Progress → Done/);
+  assert.match(r.text, /Matti: comment: "Merged"/);
+  assert.match(r.text, /Liisa: FLAGGED \(Impediment\)/);
+  assert.match(r.text, /Liisa: description edited/);
+  assert.ok(!r.text.includes('long secret text'));
+  assert.ok(!r.text.includes('To Do → In Progress'), 'old change outside the window');
+  assert.ok(!r.text.includes('Old:'), 'old comment outside the window');
+  assert.match(r.text, /without visible changes \(e\.g\. re-ranked\): A-3/);
+});
+
+test('Kanban boards: backlog skips sprints, recent changes uses the board filter', async () => {
+  let searchJql;
+  const { call, calls } = await connect(SP_ENV, {
+    'GET /rest/agile/1.0/board/8': { id: 8, name: 'Flow', type: 'kanban' },
+    'GET /rest/agile/1.0/board/8/backlog': { total: 1, issues: [issue('K-1', 'To Do', 1)] },
+    'GET /rest/agile/1.0/board/8/configuration': { filter: { id: '12345' } },
+    'POST /rest/api/3/search/jql': (u, init) => { searchJql = JSON.parse(init.body).jql; return { isLast: true, issues: [] }; },
+  });
+  const b = await call('jira_get_backlog', { board_id: 8 });
+  assert.equal(b.isError, false, b.text);
+  assert.match(b.text, /Board 8 \(Flow, kanban\)/);
+  assert.match(b.text, /1\. K-1/);
+  assert.ok(!calls.some((c) => c.path.endsWith('/sprint')), 'no sprint calls for Kanban');
+  const { call: call2 } = await connect(SP_ENV, {
+    'GET /rest/agile/1.0/board/9': { id: 9, name: 'No backlog', type: 'kanban' },
+    'GET /rest/agile/1.0/board/9/configuration': { filter: { id: '777' } },
+    'GET /rest/agile/1.0/board/9/backlog': { __status: 400, body: { errorMessages: ['The board does not support backlog'] } },
+    'POST /rest/api/3/search/jql': (u, init) => { searchJql = JSON.parse(init.body).jql; return { isLast: true, issues: [issue('K-2', 'In Progress', 2)] }; },
+  });
+  const nb = await call2('jira_get_backlog', { board_id: 9, label: 'UX' });
+  assert.equal(nb.isError, false, nb.text);
+  assert.equal(searchJql, 'filter = 777 AND statusCategory != Done AND labels = "UX" ORDER BY Rank ASC');
+  assert.match(nb.text, /## Board issues \(this Kanban board has no separate backlog\) - 1 issue\(s\), 2 SP\n1\. K-2/);
+
+  const r = await call('jira_recent_changes', { board_id: 8, hours: 24 });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(searchJql, 'filter = 12345 AND updated >= "-24h" ORDER BY updated DESC');
+  assert.match(r.text, /No changes in board Flow in the last 24 hours/);
+});
+
+test('jira_recent_changes needs a scope', async () => {
+  const { call } = await connect(ENV, {});
+  const r = await call('jira_recent_changes', {});
+  assert.equal(r.isError, true);
+  assert.match(r.text, /board_id, project_key or jql/);
+});
+
+test('jira_epic_progress sums children by category and lists unfinished work', async () => {
+  let jql;
+  const { call } = await connect(SP_ENV, {
+    'GET /rest/api/3/issue/ABC-1': { key: 'ABC-1', fields: { summary: 'Auth', status: { name: 'In Progress' }, issuetype: { name: 'Epic' } } },
+    'POST /rest/api/3/search/jql': (u, init) => {
+      jql = JSON.parse(init.body).jql;
+      return { isLast: true, issues: [issue('ABC-2', 'Done', 5), issue('ABC-3', 'In Progress', 3), issue('ABC-4', 'To Do', 2), issue('ABC-5', 'To Do', null)] };
+    },
+  });
+  const r = await call('jira_epic_progress', { key: 'abc-1' });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(jql, 'parent = ABC-1 ORDER BY Rank ASC');
+  assert.match(r.text, /Progress: 1 of 4 issues done \(25%\), 5 of 10 story points \(50%\)/);
+  assert.match(r.text, /1 issue\(s\) without an estimate/);
+  assert.match(r.text, /## In progress \(1\)\n- ABC-3/);
+  assert.match(r.text, /## To do, in rank order \(2\)\n- ABC-4.*\n- ABC-5/);
+  assert.ok(!/ABC-\d+ .*parent/.test(r.text), 'children do not repeat the parent');
+});
+
+test('jira_find_user returns account ids of real people only', async () => {
+  const { call, calls } = await connect(ENV, {
+    'GET /rest/api/3/user/search': [
+      { accountType: 'atlassian', accountId: 'abc:1', displayName: 'Maija Meikäläinen', active: true },
+      { accountType: 'app', accountId: 'bot', displayName: 'Maija Bot' },
+      { accountType: 'atlassian', accountId: 'abc:2', displayName: 'Maija Old', active: false },
+    ],
+  });
+  const r = await call('jira_find_user', { query: 'maija' });
+  assert.equal(calls[0].query.query, 'maija');
+  assert.match(r.text, /2 person\(s\)/);
+  assert.match(r.text, /Maija Meikäläinen: account id abc:1/);
+  assert.match(r.text, /Maija Old \(inactive\)/);
+  assert.ok(!r.text.includes('Bot'));
 });
 
 test('confluence_search builds escaped CQL; get_page converts ADF', async () => {

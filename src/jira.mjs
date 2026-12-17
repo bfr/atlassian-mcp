@@ -1,10 +1,25 @@
-// Jira Cloud tools (REST API v3 + Agile API 1.0).
+// Jira Cloud: shared helpers (createJira) and the core issue tools.
+// Boards/sprints/backlog live in agile.mjs, summaries (changes, epic progress) in reports.mjs.
 import { z } from 'zod';
 import { adfToText, markdownToAdf, day } from './format.mjs';
-import { UserError, issueKey, projectKey, numericId, limit } from './tool.mjs';
+import { UserError, issueKey, projectKey, limit } from './tool.mjs';
 
 const enc = encodeURIComponent;
-const MAX_SPRINT_ISSUES = 500;
+
+/** Quote a value for use inside a JQL string literal. */
+export const jqlString = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+
+/** Remove a trailing ORDER BY so a user's JQL can be combined with other conditions. */
+export const stripOrderBy = (jql) => String(jql).replace(/\s+ORDER\s+BY\s+[\s\S]*$/i, '').trim();
+
+const CATEGORY_LABEL = { new: 'To do', indeterminate: 'In progress', done: 'Done' };
+/** Jira's status category: 'new' (to do), 'indeterminate' (in progress) or 'done'. */
+export const statusCategory = (fields) => {
+  const k = fields?.status?.statusCategory?.key;
+  return k === 'done' || k === 'indeterminate' ? k : 'new';
+};
+export const categoryLabel = (k) => CATEGORY_LABEL[k] || k;
+export const round1 = (n) => Math.round(n * 10) / 10;
 
 export function createJira(http, config) {
   const browse = (key) => `${config.jiraBase}/browse/${enc(key)}`;
@@ -41,13 +56,83 @@ export function createJira(http, config) {
     return `- **${issue.key}** [${f.status?.name || '?'}] ${f.summary || ''}\n  ${bits.join(' | ')}\n  ${browse(issue.key)}`;
   }
 
+  /** One short line, for long ranked lists. */
+  function shortLine(issue, spFields, prefix = '-', { showParent = true } = {}) {
+    const f = issue.fields || {};
+    const sp = storyPoints(f, spFields);
+    const bits = [sp != null && `${sp} SP`, f.assignee?.displayName, showParent && f.parent?.key && `parent ${f.parent.key}`, f.labels?.length && f.labels.join(', ')]
+      .filter(Boolean);
+    return `${prefix} ${issue.key} [${f.status?.name || '?'}] ${f.summary || ''}${bits.length ? ` (${bits.join(' | ')})` : ''}`;
+  }
+
+  /** Count issues and story points per status category and per status. */
+  function summarize(issues, spFields) {
+    const byCategory = { new: { n: 0, sp: 0 }, indeterminate: { n: 0, sp: 0 }, done: { n: 0, sp: 0 } };
+    const byStatus = new Map();
+    let sp = 0;
+    let unestimated = 0;
+    for (const i of issues) {
+      const p = storyPoints(i.fields, spFields);
+      if (p == null) unestimated++;
+      const v = p || 0;
+      sp += v;
+      const c = byCategory[statusCategory(i.fields)];
+      c.n++; c.sp += v;
+      const name = i.fields?.status?.name || '?';
+      const s = byStatus.get(name) || { n: 0, sp: 0 };
+      s.n++; s.sp += v;
+      byStatus.set(name, s);
+    }
+    return { n: issues.length, sp, unestimated, byCategory, byStatus };
+  }
+
+  /** JQL search through all pages (enhanced search API), up to `max` issues. */
+  async function searchAll(jql, fields, { max = 500, expand } = {}) {
+    const issues = [];
+    let token;
+    let more = false;
+    do {
+      const page = await http.post('/rest/api/3/search/jql', {
+        jql, fields, maxResults: Math.min(100, max - issues.length), nextPageToken: token, ...(expand ? { expand } : {}),
+      }, { idempotent: true });
+      issues.push(...(page?.issues || []));
+      token = page?.nextPageToken;
+      more = !!token && page?.isLast === false && (page?.issues || []).length > 0;
+    } while (more && issues.length < max);
+    return { issues, truncated: more };
+  }
+
+  /** Issues from an Agile API list (sprint, backlog) through all pages, in Jira's order (rank), up to `max`. */
+  async function agileIssues(path, query, max) {
+    const issues = [];
+    let total = 0;
+    while (issues.length < max) {
+      const page = await http.get(path, { ...query, startAt: issues.length, maxResults: Math.min(50, max - issues.length) });
+      const got = page?.issues || [];
+      total = page?.total ?? got.length;
+      issues.push(...got);
+      if (!got.length || issues.length >= total) break;
+    }
+    return { issues, total: Math.max(total, issues.length) };
+  }
+
+  /** Board basics: { id, name, type: 'scrum' | 'kanban' | 'simple' }. */
+  const board = (id) => http.get(`/rest/agile/1.0/board/${enc(id)}`);
+
+  /** JQL that selects exactly the issues of a board (its saved filter). */
+  async function boardScopeJql(id) {
+    const conf = await http.get(`/rest/agile/1.0/board/${enc(id)}/configuration`);
+    const filterId = Number(conf?.filter?.id);
+    if (!Number.isInteger(filterId) || filterId <= 0) throw new UserError(`Could not read the filter of board ${id}.`);
+    return `filter = ${filterId}`;
+  }
+
   const LIST_FIELDS = ['summary', 'status', 'issuetype', 'assignee', 'priority', 'parent', 'labels', 'updated'];
 
-  return { browse, storyPointFields, storyPoints, issueLine, LIST_FIELDS };
+  return { browse, storyPointFields, storyPoints, issueLine, shortLine, summarize, searchAll, agileIssues, board, boardScopeJql, LIST_FIELDS };
 }
 
-export function registerJiraTools(tool, http, config) {
-  const jira = createJira(http, config);
+export function registerJiraTools(tool, http, config, jira) {
   const { browse, storyPointFields, storyPoints, issueLine, LIST_FIELDS } = jira;
 
   tool('atlassian_whoami', {
@@ -62,7 +147,8 @@ export function registerJiraTools(tool, http, config) {
   tool('jira_search', {
     title: 'Search Jira issues',
     description: 'Search Jira issues with JQL, e.g. `project = ABC AND sprint in openSprints() AND assignee = currentUser()` '
-      + 'or `text ~ "login" ORDER BY updated DESC`. Returns key, status, summary, type, assignee, priority, story points, parent and link.',
+      + 'or `text ~ "login" ORDER BY updated DESC`. People must be given by account id (see jira_find_user) or currentUser(). '
+      + 'Returns key, status, summary, type, assignee, priority, story points, parent and link.',
     input: {
       jql: z.string().trim().min(1).max(4000).describe('JQL query'),
       max_results: limit(25, 100),
@@ -138,82 +224,18 @@ export function registerJiraTools(tool, http, config) {
     return [`${vals.length} of ${d.total ?? vals.length} project(s):`, ...vals.map((p) => `- ${p.key}: ${p.name}${p.projectTypeKey ? ` (${p.projectTypeKey})` : ''}`)].join('\n');
   });
 
-  tool('jira_list_boards', {
-    title: 'List Jira boards',
-    description: 'List Scrum/Kanban boards, optionally for one project or by name. Use the board id with jira_list_sprints.',
-    input: {
-      project_key: projectKey.optional(),
-      name: z.string().trim().max(200).optional().describe('Part of the board name'),
-      max_results: limit(50, 50),
-    },
-  }, async ({ project_key, name, max_results }) => {
-    const d = await http.get('/rest/agile/1.0/board', { projectKeyOrId: project_key, name, maxResults: max_results });
-    const vals = d?.values || [];
-    if (!vals.length) return 'No boards found.';
-    return [`${vals.length} board(s):`, ...vals.map((b) => `- id ${b.id}: ${b.name} (${b.type}${b.location?.projectKey ? `, project ${b.location.projectKey}` : ''})`)].join('\n');
-  });
-
-  tool('jira_list_sprints', {
-    title: 'List sprints of a board',
-    description: 'List sprints of a Scrum board with dates and goals. Defaults to active and future sprints.',
-    input: {
-      board_id: numericId('Board id (from jira_list_boards)'),
-      state: z.array(z.enum(['active', 'future', 'closed'])).min(1).default(['active', 'future'])
-        .describe('Which sprints: active, future and/or closed'),
-      max_results: limit(20, 50),
-    },
-  }, async ({ board_id, state, max_results }) => {
-    // Closed sprints are returned oldest first; fetch the last page so the newest are shown.
-    let startAt = 0;
-    if (state.includes('closed')) {
-      const probe = await http.get(`/rest/agile/1.0/board/${enc(board_id)}/sprint`, { state, maxResults: 1 });
-      if (typeof probe?.total === 'number') startAt = Math.max(0, probe.total - max_results);
-    }
-    const d = await http.get(`/rest/agile/1.0/board/${enc(board_id)}/sprint`, { state, maxResults: max_results, startAt });
-    const vals = d?.values || [];
-    if (!vals.length) return `No ${state.join('/')} sprints on board ${board_id}.`;
-    return [`${vals.length} sprint(s):`, ...vals.map((s) => `- id ${s.id}: ${s.name} [${s.state}] ${day(s.startDate)} -> ${day(s.endDate)}${s.goal ? `\n  Goal: ${s.goal}` : ''}`)].join('\n');
-  });
-
-  tool('jira_get_sprint', {
-    title: 'Sprint overview',
-    description: 'Overview of one sprint: dates, goal, issue counts and story points by status, and the issue list.',
-    input: { sprint_id: numericId('Sprint id (from jira_list_sprints)') },
-  }, async ({ sprint_id }) => {
-    const spFields = await storyPointFields();
-    const sprint = await http.get(`/rest/agile/1.0/sprint/${enc(sprint_id)}`);
-    const issues = [];
-    let total = 0;
-    while (issues.length < MAX_SPRINT_ISSUES) {
-      const page = await http.get(`/rest/agile/1.0/sprint/${enc(sprint_id)}/issue`, {
-        startAt: issues.length, maxResults: 100, fields: [...LIST_FIELDS, ...spFields],
-      });
-      const got = page?.issues || [];
-      total = page?.total ?? got.length;
-      issues.push(...got);
-      if (!got.length || issues.length >= total) break;
-    }
-    const byStatus = new Map();
-    let spTotal = 0;
-    for (const i of issues) {
-      const s = i.fields?.status?.name || '?';
-      const sp = storyPoints(i.fields, spFields) || 0;
-      spTotal += sp;
-      const e = byStatus.get(s) || { n: 0, sp: 0 };
-      e.n += 1; e.sp += sp;
-      byStatus.set(s, e);
-    }
-    const r = (n) => Math.round(n * 10) / 10;
-    return [
-      `# ${sprint.name} [${sprint.state}]`,
-      `${day(sprint.startDate)} -> ${day(sprint.endDate)}${sprint.completeDate ? ` (completed ${day(sprint.completeDate)})` : ''}`,
-      sprint.goal ? `Goal: ${sprint.goal}` : 'Goal: -',
-      '',
-      `## Summary: ${issues.length} issue(s)${spFields.length ? `, ${r(spTotal)} story points` : ''}`,
-      ...[...byStatus].map(([s, e]) => `- ${s}: ${e.n} issue(s)${spFields.length ? `, ${r(e.sp)} SP` : ''}`),
-      total > issues.length ? `\n(Showing the first ${issues.length} of ${total} issues.)` : '',
-      '', '## Issues', ...issues.map((i) => issueLine(i, spFields)),
-    ].join('\n');
+  tool('jira_find_user', {
+    title: 'Find a Jira user',
+    description: 'Find people by name to get their account id, which JQL needs, e.g. `assignee = "<account id>"`. '
+      + 'Use this when the user names a person ("what is Maija working on?").',
+    input: { query: z.string().trim().min(2).max(100).describe('Part of the person\'s name'), max_results: limit(10, 50) },
+  }, async ({ query, max_results }) => {
+    const list = await http.get('/rest/api/3/user/search', { query, maxResults: max_results });
+    const people = (Array.isArray(list) ? list : []).filter((u) => u?.accountType === 'atlassian');
+    if (!people.length) return `No people found for "${query}".`;
+    return [`${people.length} person(s):`,
+      ...people.map((u) => `- ${u.displayName}${u.active === false ? ' (inactive)' : ''}: account id ${u.accountId}`),
+      '', 'In JQL use the account id, e.g. `assignee = "<account id>" AND statusCategory != Done`.'].join('\n');
   });
 
   tool('jira_get_transitions', {
@@ -278,6 +300,4 @@ export function registerJiraTools(tool, http, config) {
     await http.post(`/rest/api/3/issue/${enc(key)}/transitions`, { transition: { id: t.id } });
     return `${key.toUpperCase()} moved to "${t.to?.name || t.name}". ${browse(key.toUpperCase())}`;
   });
-
-  return jira;
 }

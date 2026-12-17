@@ -4,6 +4,24 @@ import { adfToText, markdownToAdf, markdownToStorage, clip } from '../src/format
 import { loadConfig, parseBaseUrl } from '../src/config.mjs';
 import { cqlString } from '../src/confluence.mjs';
 import { issueKey, numericId } from '../src/tool.mjs';
+import { defaultHours, describeChange } from '../src/reports.mjs';
+import { jqlString, stripOrderBy } from '../src/jira.mjs';
+
+test('recent-changes helpers', () => {
+  assert.equal(defaultHours(new Date('2026-12-14T09:00:00')), 72); // Monday
+  assert.equal(defaultHours(new Date('2026-12-15T09:00:00')), 24);
+  assert.equal(defaultHours(new Date('2026-12-20T09:00:00')), 48); // Sunday
+  assert.equal(describeChange({ field: 'Rank' }), null);
+  assert.equal(describeChange({ field: 'Flagged', toString: '' }).kind, 'unflagged');
+  assert.equal(describeChange({ field: 'description', toString: 'secret' }).text, 'description edited');
+  assert.equal(describeChange({ field: 'Story point estimate', fromString: '1', toString: '3' }).text, 'Story point estimate 1 → 3');
+});
+
+test('JQL helpers', () => {
+  assert.equal(jqlString('a "b" \\'), '"a \\"b\\" \\\\"');
+  assert.equal(stripOrderBy('project = A ORDER BY rank'), 'project = A');
+  assert.equal(stripOrderBy('summary ~ "order"'), 'summary ~ "order"');
+});
 
 test('adfToText handles common nodes', () => {
   const doc = {

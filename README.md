@@ -17,9 +17,14 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 | `jira_search` | Search issues with JQL (paged) |
 | `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments |
 | `jira_list_projects` | Projects you can see |
+| `jira_find_user` | Find people by name, to get the account id that JQL needs |
 | `jira_list_boards` | Scrum/Kanban boards, optionally for one project |
 | `jira_list_sprints` | Active/future/closed sprints of a board |
-| `jira_get_sprint` | Sprint overview: goal, dates, counts and story points by status, issue list |
+| `jira_get_sprint` | Sprint overview: goal, dates, progress (to do / in progress / done) with story points, issue list |
+| `jira_get_backlog` | A board's backlog in Jira's rank order, future sprints first; optional label or JQL filter |
+| `jira_sprint_history` | Velocity: committed vs. completed points for recent sprints, averages, suggested commitment |
+| `jira_recent_changes` | What changed since the previous working day (status, assignee, flags, sprint moves, comments) - for stand-ups |
+| `jira_epic_progress` | An epic's children by to do / in progress / done with story points, and the unfinished work |
 | `jira_get_transitions` | Status changes possible for an issue |
 | `confluence_search` | Search pages by words (optionally in one space) or by CQL |
 | `confluence_get_page` | Read a page as text (with its version number) |
@@ -31,6 +36,9 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 | `jira_transition_issue` | Change an issue's status |
 | `confluence_create_page` | Create a page |
 | `confluence_update_page` | Append to or replace a page; refuses if the page changed since you read it |
+
+`jira_sprint_history` uses the same data as Jira's Velocity Chart. That endpoint (`/rest/greenhopper/1.0/rapid/charts/velocity`)
+is what Jira's own UI uses but is not part of the documented REST API, so it could change; the tool reports failures instead of guessing.
 
 Write tools accept a small Markdown subset (headings, bullet and numbered lists, code blocks, paragraphs). Everything
 else is stored as plain text, so model-written content can't inject HTML or Confluence macros.
@@ -96,14 +104,16 @@ server.mjs            entry point: config → tools → stdio
 src/config.mjs        reads and validates environment variables
 src/http.mjs          the only HTTP code: auth, timeout, retries, safe errors
 src/tool.mjs          input schemas + wrapper that registers a tool (config check, errors, output limit)
-src/jira.mjs          Jira tools
+src/jira.mjs          Jira helpers (paging, story points, summaries) + issue tools
+src/agile.mjs         boards, sprints, backlog, velocity
+src/reports.mjs       recent changes, epic progress
 src/confluence.mjs    Confluence tools
 src/format.mjs        Atlassian Document Format → text, Markdown subset → ADF / storage format
 test/                 node:test tests (network stubbed; one test starts the real server)
 ```
 
 Adding a tool: `tool('name', { title, description, input: { …zod… }, write?: true }, async (args) => 'text')` in
-`src/jira.mjs` or `src/confluence.mjs`, then add a test.
+the matching `src/*.mjs` file, then add a test.
 
 ## License
 
