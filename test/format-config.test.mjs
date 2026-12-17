@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { adfToText, markdownToAdf, markdownToStorage, clip } from '../src/format.mjs';
+import { adfToText, adfEditableAsText, markdownToAdf, markdownToStorage, clip } from '../src/format.mjs';
 import { loadConfig, parseBaseUrl } from '../src/config.mjs';
 import { cqlString } from '../src/confluence.mjs';
 import { issueKey, numericId } from '../src/tool.mjs';
@@ -117,4 +117,35 @@ test('config: https Atlassian hosts only, Confluence derived from site', () => {
   assert.equal(bad.allowWrite, true);
   assert.ok(bad.problems.some((p) => p.includes('ATLASSIAN_TOKEN')));
   assert.ok(bad.problems.some((p) => p.includes('JIRA_STORY_POINTS_FIELD')));
+});
+
+test('markdownToAdf turns inline Markdown into marks, and adfToText output converts back unchanged', () => {
+  const p = markdownToAdf('Use **bold _both_** and `x_y` or ~~old~~, see [docs](https://example.com/a) and https://example.com/b. snake_case stays.').content[0].content;
+  assert.deepEqual(p.map((n) => [n.text, (n.marks || []).map((m) => m.type).join('+')]), [
+    ['Use ', ''], ['bold ', 'strong'], ['both', 'strong+em'], [' and ', ''], ['x_y', 'code'], [' or ', ''], ['old', 'strike'],
+    [', see ', ''], ['docs', 'link'], [' and ', ''], ['https://example.com/b', 'link'], ['. snake_case stays.', ''],
+  ]);
+  const doc = { type: 'doc', version: 1, content: [
+    { type: 'heading', attrs: { level: 2, localId: 'h1' }, content: [{ type: 'text', text: 'Goal ' }] },
+    { type: 'paragraph', content: [{ type: 'text', text: 'Do ' }, { type: 'text', text: 'this', marks: [{ type: 'em' }, { type: 'strong' }] }, { type: 'hardBreak' }, { type: 'hardBreak' }, { type: 'text', text: 'Then that' }] },
+    { type: 'paragraph', content: [] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'a', marks: [{ type: 'link', attrs: { href: 'https://e.com' } }] }] }] }] },
+    { type: 'orderedList', attrs: { order: 1 }, content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'one' }] }] }] },
+    { type: 'codeBlock', attrs: { language: 'js' }, content: [{ type: 'text', text: 'let **a** = 1' }] },
+  ] };
+  assert.equal(adfEditableAsText(doc), true);
+  assert.equal(adfEditableAsText(null), true);
+});
+
+test('adfEditableAsText refuses descriptions that would lose something', () => {
+  const doc = (...content) => ({ type: 'doc', version: 1, content });
+  const para = (...content) => ({ type: 'paragraph', content });
+  assert.equal(adfEditableAsText(doc(para({ type: 'mention', attrs: { id: '1', text: '@Maija' } }))), false);
+  assert.equal(adfEditableAsText(doc({ type: 'mediaSingle', content: [{ type: 'media', attrs: { id: 'x' } }] })), false);
+  assert.equal(adfEditableAsText(doc(para({ type: 'text', text: 'red', marks: [{ type: 'textColor', attrs: { color: '#f00' } }] }))), false);
+  assert.equal(adfEditableAsText(doc(para({ type: 'text', text: 'a ' }), para({ type: 'inlineCard', attrs: { url: 'https://figma.com/x' } }))), false);
+  assert.equal(adfEditableAsText(doc(para({ type: 'text', text: '1. looks like a list' }))), false);
+  assert.equal(adfEditableAsText(doc({ type: 'bulletList', content: [{ type: 'listItem', content: [para({ type: 'text', text: 'a' }),
+    { type: 'bulletList', content: [{ type: 'listItem', content: [para({ type: 'text', text: 'nested' })] }] }] }] })), false);
+  assert.equal(adfEditableAsText('plain string'), false);
 });

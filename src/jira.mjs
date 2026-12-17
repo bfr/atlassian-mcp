@@ -1,8 +1,8 @@
 // Jira Cloud: shared helpers (createJira) and the core issue tools.
 // Boards/sprints/backlog live in agile.mjs, summaries (changes, epic progress) in reports.mjs.
 import { z } from 'zod';
-import { adfToText, markdownToAdf, day } from './format.mjs';
-import { UserError, issueKey, projectKey, limit } from './tool.mjs';
+import { adfToText, adfEditableAsText, markdownToAdf, day } from './format.mjs';
+import { UserError, issueKey, projectKey, numericId, limit } from './tool.mjs';
 
 const enc = encodeURIComponent;
 
@@ -184,14 +184,17 @@ export function registerJiraTools(tool, http, config, jira) {
     input: {
       key: issueKey,
       comments: z.coerce.number().int().min(0).max(50).default(5).describe('How many latest comments to include (0-50, default 5)'),
+      edit_info: z.boolean().default(false).describe('Programs only: also return what the current user may change (fields, status moves, comments)'),
+      board_id: numericId('Board id').optional().describe('Programs only, with edit_info: board whose estimate field may be used for story points'),
     },
-  }, async ({ key, comments }) => {
+  }, async ({ key, comments, edit_info, board_id }) => {
     const spFields = await storyPointFields();
     const fields = ['summary', 'status', 'issuetype', 'assignee', 'reporter', 'priority', 'parent', 'labels', 'components',
       'fixVersions', 'created', 'updated', 'duedate', 'resolution', 'description', 'subtasks', 'issuelinks', ...spFields];
     const d = await http.get(`/rest/api/3/issue/${enc(key)}`, { fields });
     const f = d.fields || {};
     const sp = storyPoints(f, spFields);
+    const description = adfToText(f.description);
     const out = [
       `# ${d.key}: ${f.summary || ''}`,
       `Link: ${browse(d.key)}`,
@@ -201,27 +204,60 @@ export function registerJiraTools(tool, http, config, jira) {
       `Parent: ${f.parent ? `${f.parent.key} - ${f.parent.fields?.summary || ''}` : '-'}`,
       `Labels: ${f.labels?.join(', ') || '-'} | Components: ${f.components?.map((c) => c.name).join(', ') || '-'} | Fix versions: ${f.fixVersions?.map((v) => v.name).join(', ') || '-'}`,
       `Created: ${day(f.created)} | Updated: ${day(f.updated)} | Due: ${day(f.duedate)}`,
-      '', '## Description', adfToText(f.description) || '(no description)',
+      '', '## Description', description || '(no description)',
     ];
-    if (f.subtasks?.length) {
-      out.push('', '## Subtasks', ...f.subtasks.map((s) => `- ${s.key} [${s.fields?.status?.name || '?'}] ${s.fields?.summary || ''}`));
-    }
-    if (f.issuelinks?.length) {
-      out.push('', '## Links', ...f.issuelinks.map((l) => {
-        const other = l.outwardIssue || l.inwardIssue;
-        const rel = l.outwardIssue ? l.type?.outward : l.type?.inward;
-        return `- ${rel || 'relates to'} ${other?.key || '?'} [${other?.fields?.status?.name || '?'}] ${other?.fields?.summary || ''}`;
-      }));
-    }
+    const subtasks = (f.subtasks || []).map((s) => ({ key: s.key, summary: s.fields?.summary ?? null, status: s.fields?.status?.name ?? null }));
+    if (subtasks.length) out.push('', '## Subtasks', ...subtasks.map((s) => `- ${s.key} [${s.status || '?'}] ${s.summary || ''}`));
+    const links = (f.issuelinks || []).map((l) => {
+      const other = l.outwardIssue || l.inwardIssue;
+      return { relation: (l.outwardIssue ? l.type?.outward : l.type?.inward) || 'relates to', key: other?.key ?? null,
+        summary: other?.fields?.summary ?? null, status: other?.fields?.status?.name ?? null };
+    });
+    if (links.length) out.push('', '## Links', ...links.map((l) => `- ${l.relation} ${l.key || '?'} [${l.status || '?'}] ${l.summary || ''}`));
+    let commentList = [];
+    let commentTotal = 0;
     if (comments > 0) {
       const c = await http.get(`/rest/api/3/issue/${enc(key)}/comment`, { orderBy: '-created', maxResults: comments });
-      const list = c?.comments || [];
-      out.push('', `## Latest comments (${list.length} of ${c?.total ?? list.length})`);
-      if (!list.length) out.push('(no comments)');
-      for (const cm of list) out.push(`**${cm.author?.displayName || '?'}**, ${day(cm.created)}:\n${adfToText(cm.body)}\n`);
+      commentList = (c?.comments || []).map((cm) => ({ author: cm.author?.displayName ?? null, created: cm.created ?? null, body: adfToText(cm.body) }));
+      commentTotal = c?.total ?? commentList.length;
+      out.push('', `## Latest comments (${commentList.length} of ${commentTotal})`);
+      if (!commentList.length) out.push('(no comments)');
+      for (const cm of commentList) out.push(`**${cm.author || '?'}**, ${day(cm.created)}:\n${cm.body}\n`);
     }
-    return out.join('\n');
+    const data = {
+      ...issueData(d, spFields),
+      priority: f.priority?.name ?? null, reporter: f.reporter?.displayName ?? null,
+      parent: f.parent ? { key: f.parent.key, summary: f.parent.fields?.summary ?? null } : null,
+      labels: f.labels || [], components: (f.components || []).map((c) => c.name), fixVersions: (f.fixVersions || []).map((v) => v.name),
+      created: f.created ?? null, updated: f.updated ?? null, due: f.duedate ?? null, resolution: f.resolution?.name ?? null,
+      description, descriptionEditableAsText: adfEditableAsText(f.description), subtasks, links, comments: commentList, commentTotal,
+    };
+    if (edit_info) data.edit = await editInfo(d.key, spFields, board_id);
+    return { text: out.join('\n'), data };
   });
+
+  /** The board's estimate of an issue ({ fieldId, value }), or null when the issue isn't on that board. */
+  const boardEstimate = (key, boardId) => http.get(`/rest/agile/1.0/issue/${enc(key)}/estimation`, { boardId })
+    .then((e) => (e?.fieldId ? e : null)).catch(() => null);
+
+  /** What the current user may change on an issue, according to Jira itself. */
+  async function editInfo(key, spFields, boardId) {
+    const [meta, trans, perms, estimate] = await Promise.all([
+      http.get(`/rest/api/3/issue/${enc(key)}/editmeta`).catch(() => ({})),
+      http.get(`/rest/api/3/issue/${enc(key)}/transitions`).catch(() => ({})),
+      http.get('/rest/api/3/mypermissions', { issueKey: key, permissions: 'ADD_COMMENTS' }).catch(() => ({})),
+      boardId ? boardEstimate(key, boardId) : null,
+    ]);
+    const editable = meta?.fields || {};
+    return {
+      summary: !!editable.summary,
+      description: !!editable.description,
+      // Story points: on the edit screen, or (like Jira's own boards do) through the board's estimation field.
+      storyPoints: spFields.some((id) => editable[id]) || !!estimate,
+      transitions: (trans?.transitions || []).map((t) => ({ id: String(t.id), name: t.name ?? null, to: t.to?.name ?? null })),
+      comment: perms?.permissions?.ADD_COMMENTS?.havePermission === true,
+    };
+  }
 
   tool('jira_list_projects', {
     title: 'List Jira projects',
@@ -366,6 +402,51 @@ export function registerJiraTools(tool, http, config, jira) {
     if (priority) fields.priority = { name: priority };
     const d = await http.post('/rest/api/3/issue', { fields });
     return `Created ${d.key}: ${summary}\n${browse(d.key)}`;
+  });
+
+  tool('jira_update_issue', {
+    title: 'Update a Jira issue',
+    description: 'Change the summary, description and/or story points of a Jira issue. Only the fields given are changed. '
+      + 'Confirm the change with the user before calling. Description supports simple Markdown and REPLACES the whole description: '
+      + 'only change it when jira_get_issue shows it is plain text without images, tables or mentions.',
+    write: true,
+    input: {
+      key: issueKey,
+      summary: z.string().trim().min(1).max(255).optional().describe('New title'),
+      description: z.string().max(30000).optional().describe('New description (simple Markdown); replaces the old one'),
+      story_points: z.number().min(0).max(1000).nullable().optional().describe('New story points; null clears them'),
+      board_id: numericId('Board id').optional().describe('Board of the issue; used for story points when the field is not on the edit screen'),
+    },
+  }, async ({ key: rawKey, summary, description, story_points, board_id }) => {
+    const key = rawKey.toUpperCase();
+    const fields = {};
+    if (summary !== undefined) fields.summary = summary;
+    if (description !== undefined) {
+      // Never flatten a rich description (images, tables, mentions…): only replace one that text can represent fully.
+      const cur = await http.get(`/rest/api/3/issue/${enc(key)}`, { fields: ['description'] });
+      if (!adfEditableAsText(cur?.fields?.description)) {
+        throw new UserError(`The description of ${key} has formatting that would be lost (images, tables, mentions, colours…). `
+          + 'Change it in Jira instead, or add a comment.');
+      }
+      fields.description = markdownToAdf(description);
+    }
+    let viaBoard = false;
+    if (story_points !== undefined) {
+      const meta = await http.get(`/rest/api/3/issue/${enc(key)}/editmeta`);
+      const id = (await storyPointFields()).find((f) => meta?.fields?.[f]);
+      if (id) fields[id] = story_points;
+      else if (board_id && await boardEstimate(key, board_id)) viaBoard = true;
+      else throw new UserError(`Story points can't be changed on ${key}: the field is not on its edit screen`
+        + (board_id ? ' and the issue is not on that board.' : '. Give the board_id of a board the issue is on.'));
+    }
+    if (!Object.keys(fields).length && !viaBoard) throw new UserError('Nothing to change: give summary, description or story_points.');
+    if (Object.keys(fields).length) await http.put(`/rest/api/3/issue/${enc(key)}`, { fields });
+    if (viaBoard) {
+      await http.put(`/rest/agile/1.0/issue/${enc(key)}/estimation`, { value: story_points == null ? null : String(story_points) },
+        { query: { boardId: board_id } });
+    }
+    const what = [summary !== undefined && 'title', description !== undefined && 'description', story_points !== undefined && 'story points'].filter(Boolean);
+    return `Updated ${what.join(', ')} of ${key}: ${browse(key.toUpperCase())}`;
   });
 
   tool('jira_add_comment', {

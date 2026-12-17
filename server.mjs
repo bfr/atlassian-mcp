@@ -17,7 +17,7 @@ import { registerReportTools } from './src/reports.mjs';
 import { registerConfluenceTools } from './src/confluence.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 
 const INSTRUCTIONS = `Tools for Jira and Confluence Cloud.
 - Issue keys look like ABC-123; use jira_search with JQL for lists, jira_get_issue for details.

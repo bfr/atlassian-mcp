@@ -402,3 +402,72 @@ test('jira_transition_issue resolves names and lists options when unknown', asyn
   assert.equal(good.isError, false, good.text);
   assert.deepEqual(posted, { transition: { id: '31' } });
 });
+
+test('jira_get_issue returns structured data and, with edit_info, what the user may change', async () => {
+  const { client } = await connect(ENV, {
+    'GET /rest/api/3/field': [{ id: 'customfield_10016', name: 'Story point estimate' }],
+    'GET /rest/api/3/issue/ABC-7': { key: 'ABC-7', fields: { summary: 'Fix login', status: { name: 'To Do', statusCategory: { key: 'new' } }, customfield_10016: 2,
+      description: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Hi', marks: [{ type: 'strong' }] }] }] } } },
+    'GET /rest/api/3/issue/ABC-7/comment': { total: 0, comments: [] },
+    'GET /rest/api/3/issue/ABC-7/editmeta': { fields: { summary: {}, customfield_10016: {} } },
+    'GET /rest/api/3/issue/ABC-7/transitions': { transitions: [{ id: 21, name: 'Start', to: { name: 'In Progress' } }] },
+    'GET /rest/api/3/mypermissions': { permissions: { ADD_COMMENTS: { havePermission: true } } },
+  });
+  const plain = await client.callTool({ name: 'jira_get_issue', arguments: { key: 'ABC-7' } });
+  assert.equal(plain.structuredContent.summary, 'Fix login');
+  assert.equal(plain.structuredContent.description, '**Hi**');
+  assert.equal(plain.structuredContent.descriptionEditableAsText, true);
+  assert.equal(plain.structuredContent.edit, undefined);
+  const r = await client.callTool({ name: 'jira_get_issue', arguments: { key: 'ABC-7', edit_info: true } });
+  assert.deepEqual(r.structuredContent.edit, { summary: true, description: false, storyPoints: true,
+    transitions: [{ id: '21', name: 'Start', to: 'In Progress' }], comment: true });
+});
+
+test('jira_update_issue sends only the given fields, story points to the field on the edit screen', async () => {
+  let put;
+  const { call, client } = await connect({ ...ENV, ALLOW_WRITE_TOOLS: 'true' }, {
+    'GET /rest/api/3/field': [{ id: 'customfield_10016', name: 'Story point estimate' }, { id: 'customfield_10027', name: 'Story Points' }],
+    'GET /rest/api/3/issue/ABC-1/editmeta': { fields: { summary: {}, customfield_10027: {} } },
+    'GET /rest/api/3/issue/ABC-1': { key: 'ABC-1', fields: { description: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'old' }] }] } } },
+    'GET /rest/api/3/issue/ABC-9': { key: 'ABC-9', fields: { description: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'mention', attrs: { id: '1', text: '@Maija' } }] }] } } },
+    'PUT /rest/api/3/issue/ABC-1': (u, init) => { put = JSON.parse(init.body); return null; },
+    'PUT /rest/api/3/issue/ABC-9': () => { throw new Error('must not be called'); },
+  });
+  const rich = await call('jira_update_issue', { key: 'ABC-9', description: 'flat' });
+  assert.equal(rich.isError, true);
+  assert.match(rich.text, /would be lost/);
+  const { tools } = await client.listTools();
+  assert.equal(tools.find((t) => t.name === 'jira_update_issue').annotations.readOnlyHint, false);
+  const r = await call('jira_update_issue', { key: 'abc-1', summary: 'New title', description: 'Some **bold**', story_points: 5 });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(put.fields.summary, 'New title');
+  assert.equal(put.fields.customfield_10027, 5);
+  assert.equal(put.fields.customfield_10016, undefined);
+  assert.deepEqual(put.fields.description.content[0].content[1], { type: 'text', text: 'bold', marks: [{ type: 'strong' }] });
+  const none = await call('jira_update_issue', { key: 'ABC-1' });
+  assert.equal(none.isError, true);
+});
+
+test('story points not on the edit screen go through the board estimation API', async () => {
+  let est;
+  const { call, client } = await connect({ ...ENV, ALLOW_WRITE_TOOLS: 'true' }, {
+    'GET /rest/api/3/field': [{ id: 'customfield_10027', name: 'Story Points' }],
+    'GET /rest/api/3/issue/ABC-2': { key: 'ABC-2', fields: { summary: 'S' } },
+    'GET /rest/api/3/issue/ABC-2/comment': { total: 0, comments: [] },
+    'GET /rest/api/3/issue/ABC-2/editmeta': { fields: { summary: {} } },
+    'GET /rest/api/3/issue/ABC-2/transitions': { transitions: [] },
+    'GET /rest/api/3/mypermissions': { permissions: {} },
+    'GET /rest/agile/1.0/issue/ABC-2/estimation': (u) => (u.searchParams.get('boardId') === '7' ? { fieldId: 'customfield_10027', value: 2 } : { __status: 404 }),
+    'PUT /rest/agile/1.0/issue/ABC-2/estimation': (u, init) => { est = { board: u.searchParams.get('boardId'), body: JSON.parse(init.body) }; return {}; },
+  });
+  const info = await client.callTool({ name: 'jira_get_issue', arguments: { key: 'ABC-2', edit_info: true, board_id: '7' } });
+  assert.equal(info.structuredContent.edit.storyPoints, true);
+  const other = await client.callTool({ name: 'jira_get_issue', arguments: { key: 'ABC-2', edit_info: true, board_id: '8' } });
+  assert.equal(other.structuredContent.edit.storyPoints, false);
+  const no = await call('jira_update_issue', { key: 'ABC-2', story_points: 3 });
+  assert.equal(no.isError, true);
+  assert.match(no.text, /board_id/);
+  const r = await call('jira_update_issue', { key: 'ABC-2', story_points: 3, board_id: 7 });
+  assert.equal(r.isError, false, r.text);
+  assert.deepEqual(est, { board: '7', body: { value: '3' } });
+});

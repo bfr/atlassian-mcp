@@ -1,7 +1,7 @@
 // Text conversions:
 //  - adfToText: Atlassian Document Format (Jira descriptions/comments, Confluence pages) -> readable Markdown-ish text
 //  - markdownToAdf / markdownToStorage: a small Markdown subset (headings, bullet/numbered lists,
-//    code blocks, paragraphs) -> Jira ADF or Confluence storage XHTML. Everything else is kept as plain text
+//    code blocks, paragraphs; for ADF also **bold**, _italic_, `code`, ~~strike~~ and links) -> Jira ADF or Confluence storage XHTML. Everything else is kept as plain text
 //    and HTML-escaped, so model-written text can't inject markup or macros.
 
 // ─────────────── ADF -> text ───────────────
@@ -164,11 +164,43 @@ export function parseMarkdownLite(text) {
 
 const adfText = (text) => (text ? [{ type: 'text', text }] : []);
 
+// Inline Markdown -> ADF text nodes with marks: **bold**, _italic_, `code`, ~~strike~~, [text](https://…) and bare
+// https:// links. These are exactly the forms adfToText writes, so simple descriptions survive text -> ADF unchanged.
+const INLINE = [
+  { re: /`([^`\n]+)`/, mark: () => ({ type: 'code' }), plain: true },
+  { re: /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/, mark: (m) => ({ type: 'link', attrs: { href: m[2] } }) },
+  { re: /\*\*(?=\S)([^\n]*?\S)\*\*/, mark: () => ({ type: 'strong' }) },
+  { re: /~~(?=\S)([^\n]*?\S)~~/, mark: () => ({ type: 'strike' }) },
+  { re: /(?<![\p{L}\p{N}_])_(?=\S)([^\n]*?\S)_(?![\p{L}\p{N}_])/u, mark: () => ({ type: 'em' }) },
+  { re: /https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/, mark: (m) => ({ type: 'link', attrs: { href: m[0] } }), whole: true },
+];
+
+function inlineAdf(text, marks = []) {
+  const out = [];
+  const push = (t, ms) => { if (t) out.push(ms.length ? { type: 'text', text: t, marks: ms } : { type: 'text', text: t }); };
+  let rest = String(text ?? '');
+  while (rest) {
+    let best = null;
+    for (const p of INLINE) {
+      const m = p.re.exec(rest);
+      if (m && (!best || m.index < best.m.index)) best = { p, m };
+    }
+    if (!best) { push(rest, marks); break; }
+    const { p, m } = best;
+    push(rest.slice(0, m.index), marks);
+    const ms = [...marks, p.mark(m)];
+    if (p.plain || p.whole) push(p.whole ? m[0] : m[1], ms);
+    else out.push(...inlineAdf(m[1], ms));
+    rest = rest.slice(m.index + m[0].length);
+  }
+  return out;
+}
+
 function adfLines(lines) {
   const content = [];
   lines.forEach((l, i) => {
     if (i > 0) content.push({ type: 'hardBreak' });
-    content.push(...adfText(l));
+    content.push(...inlineAdf(l));
   });
   return content;
 }
@@ -176,16 +208,79 @@ function adfLines(lines) {
 export function markdownToAdf(text) {
   const content = parseMarkdownLite(text).map((b) => {
     switch (b.type) {
-      case 'heading': return { type: 'heading', attrs: { level: b.level }, content: adfText(b.text) };
+      case 'heading': return { type: 'heading', attrs: { level: b.level }, content: inlineAdf(b.text) };
       case 'code': return { type: 'codeBlock', attrs: b.language ? { language: b.language } : {}, content: adfText(b.text) };
       case 'list': return {
         type: b.ordered ? 'orderedList' : 'bulletList',
-        content: b.items.map((it) => ({ type: 'listItem', content: [{ type: 'paragraph', content: adfText(it) }] })),
+        content: b.items.map((it) => ({ type: 'listItem', content: [{ type: 'paragraph', content: inlineAdf(it) }] })),
       };
       default: return { type: 'paragraph', content: adfLines(b.lines) };
     }
   });
   return { type: 'doc', version: 1, content: content.length ? content : [{ type: 'paragraph', content: [] }] };
+}
+
+/** ADF for comparing: no localIds, empty attrs or empty paragraphs; marks sorted; neighbouring text with the same marks joined. */
+function canonicalAdf(n) {
+  if (!n || typeof n !== 'object') return n;
+  const out = { type: n.type };
+  const attrs = { ...(n.attrs || {}) };
+  delete attrs.localId;
+  if (n.type === 'orderedList' && Number(attrs.order) === 1) delete attrs.order;
+  if (Object.keys(attrs).length) out.attrs = attrs;
+  if (n.type === 'text') {
+    out.text = n.text || '';
+    const marks = (n.marks || []).map((m) => JSON.stringify(m)).sort();
+    if (marks.length) out.marks = marks;
+    return out;
+  }
+  let kids = [];
+  for (const k of (n.content || []).map(canonicalAdf).flatMap(splitParagraph)) {
+    if (k?.type === 'paragraph' && !k.content.length && n.type !== 'listItem') continue;
+    const prev = kids[kids.length - 1];
+    if (k?.type === 'text' && prev?.type === 'text' && JSON.stringify(prev.marks) === JSON.stringify(k.marks)) prev.text += k.text;
+    else kids.push(k);
+  }
+  if (n.type === 'paragraph' || n.type === 'heading') kids = trimInline(kids);
+  out.content = kids;
+  return out;
+}
+
+// Whitespace that doesn't show: spaces and line breaks at the start or end of a paragraph or heading.
+function trimInline(kids) {
+  while (kids[0]?.type === 'hardBreak') kids.shift();
+  while (kids.at(-1)?.type === 'hardBreak') kids.pop();
+  if (kids[0]?.type === 'text') kids[0].text = kids[0].text.replace(/^\s+/, '');
+  if (kids.at(-1)?.type === 'text') kids.at(-1).text = kids.at(-1).text.replace(/\s+$/, '');
+  kids.forEach((k, i) => {
+    if (k.type !== 'text') return;
+    if (kids[i + 1]?.type === 'hardBreak') k.text = k.text.replace(/[ \t]+$/, '');
+    if (kids[i - 1]?.type === 'hardBreak') k.text = k.text.replace(/^[ \t]+/, '');
+  });
+  return kids.filter((k) => k.type !== 'text' || k.text);
+}
+
+// A blank line typed inside a paragraph (two line breaks) looks the same as two paragraphs.
+function splitParagraph(k) {
+  if (k?.type !== 'paragraph') return [k];
+  const parts = [[]];
+  k.content.forEach((c, i) => {
+    if (c.type === 'hardBreak' && (k.content[i + 1]?.type === 'hardBreak' || k.content[i - 1]?.type === 'hardBreak')) {
+      if (parts.at(-1).length) parts.push([]);
+    } else parts.at(-1).push(c);
+  });
+  return parts.map((content) => ({ ...k, content: trimInline(content) }));
+}
+
+/**
+ * True when `doc` (a Jira description or comment in ADF) can be edited as text: converting it to text and back
+ * gives the same document. False for images, tables, mentions, panels, colours, nested lists and the like.
+ */
+export function adfEditableAsText(doc) {
+  if (doc == null) return true;
+  if (typeof doc !== 'object' || doc.type !== 'doc') return false;
+  const back = markdownToAdf(adfToText(doc));
+  return JSON.stringify(canonicalAdf(back)) === JSON.stringify(canonicalAdf(doc));
 }
 
 // ─────────────── blocks -> Confluence storage format ───────────────

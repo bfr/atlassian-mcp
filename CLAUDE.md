@@ -22,7 +22,7 @@ Don't read or print `.env` in full.
    - `ATLASSIAN_SITE_URL`: the start of their Jira address, e.g. `https://<site>.atlassian.net` (nothing after `.net`).
      Only Atlassian **Cloud** works; for a site not on `*.atlassian.net` also set `ATLASSIAN_ALLOWED_HOSTS`.
    They say when done; then check each is set (without printing values).
-4. **Changes allowed?** Ask: "Should the AI be able to make changes in Jira and Confluence (create issues, comment, change
+4. **Changes allowed?** Ask: "Should the AI be able to make changes in Jira and Confluence (create and edit issues, comment, change
    status, edit pages), or only read?" Default and recommendation: read-only (`ALLOW_WRITE_TOOLS=false`). Set
    `ALLOW_WRITE_TOOLS=true` in `.env` only if they clearly want it, and mention that their AI client asks before each tool call.
 5. **Check the connection:** `npm run check`. Success ends with "✓ The Atlassian connection works". Report the site and

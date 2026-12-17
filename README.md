@@ -23,7 +23,7 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 | `atlassian_whoami` | Check the connection: which account and site are used |
 | `jira_search` | Search issues with JQL (paged) |
 | `jira_find_issues` | Quick lookup by key prefix, bare number or title words; optional status category and "assigned to me" filters; empty query = recently viewed (or newest matching, with filters) |
-| `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments |
+| `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments. Also returns the same as structured data; with `edit_info` it lists what the user may change (for apps) |
 | `jira_list_projects` | Projects you can see |
 | `jira_find_user` | Find people by name, to get the account id that JQL needs |
 | `jira_list_boards` | Scrum/Kanban boards, optionally for one project |
@@ -40,6 +40,7 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 | `confluence_list_spaces` | Spaces you can see |
 | *Write tools (only with `ALLOW_WRITE_TOOLS=true`)* | |
 | `jira_create_issue` | Create an issue (any project, type, parent, labels, priority) |
+| `jira_update_issue` | Change an issue's title, description and/or story points (story points through the board's estimate when the field isn't on the edit screen). A description is only safe to replace when `jira_get_issue` reports `descriptionEditableAsText` (no images, tables, mentions…) |
 | `jira_add_comment` | Comment on an issue |
 | `jira_transition_issue` | Change an issue's status |
 | `confluence_create_page` | Create a page |
@@ -53,8 +54,9 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 `jira_sprint_history` uses the same data as Jira's Velocity Chart. That endpoint (`/rest/greenhopper/1.0/rapid/charts/velocity`)
 is what Jira's own UI uses but is not part of the documented REST API, so it could change; the tool reports failures instead of guessing.
 
-Write tools accept a small Markdown subset (headings, bullet and numbered lists, code blocks, paragraphs). Everything
-else is stored as plain text, so model-written content can't inject HTML or Confluence macros.
+Write tools accept a small Markdown subset (headings, bullet and numbered lists, code blocks, paragraphs; in Jira also
+`**bold**`, `_italic_`, `` `code` ``, `~~strike~~` and links). Everything else is stored as plain text, so model-written
+content can't inject HTML or Confluence macros.
 
 ## Settings
 
