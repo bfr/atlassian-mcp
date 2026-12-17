@@ -9,6 +9,13 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 
 **Read-only by default.** Tools that change data are only registered when `ALLOW_WRITE_TOOLS=true`.
 
+**Requirements:** Node.js 22+, a Jira/Confluence **Cloud** site (`https://<site>.atlassian.net`), and your own
+[Atlassian API token](https://id.atlassian.com/manage-profile/security/api-tokens).
+
+> **Using the [Scrummaster Assistant](https://github.com/bfr/scrummaster-tool) app?** You don't need to set this up
+> yourself: the app downloads and starts this MCP for you (`npm install` there) and passes your Atlassian settings to it.
+> The instructions below are for using the MCP on its own, e.g. from Claude Desktop, Claude Code, Cursor or VS Code.
+
 ## Tools
 
 | Tool | What it does |
@@ -68,29 +75,59 @@ If settings are missing the server still starts. Tools then answer with a messag
 
 ## Use
 
+### 1. Install and configure
+
 ```bash
 git clone https://github.com/bfr/atlassian-mcp.git
 cd atlassian-mcp
 npm install          # Node 22+
-cp .env.example .env # fill in your email, token and site
-node server.mjs      # speaks MCP over stdio (Ctrl+C to stop)
-npm test
+cp .env.example .env # then fill in your email, token and site
 ```
 
-As a dependency of your own app: `npm install github:bfr/atlassian-mcp`, then start
-`node_modules/atlassian-mcp/server.mjs` with an MCP stdio client and pass the settings as environment variables.
+Keep the token in this `.env` file: the server reads the `.env` next to `server.mjs` wherever it is started from,
+so you don't have to copy the token into each client's config.
 
-Claude Desktop / Claude Code (`mcpServers` in the config):
+### 2. Connect your AI client
+
+The server speaks MCP over **stdio**, so the client starts it on your own computer. Use the absolute path to `server.mjs`.
+
+**Claude Code:**
+
+```bash
+claude mcp add atlassian -- node /absolute/path/to/atlassian-mcp/server.mjs
+```
+
+**Claude Desktop, Cursor, VS Code and other clients** (`mcpServers` in the client's MCP config):
 
 ```json
 {
-  "atlassian": {
-    "command": "node",
-    "args": ["/absolute/path/to/atlassian-mcp/server.mjs"],
-    "env": { "ATLASSIAN_EMAIL": "you@example.com", "ATLASSIAN_TOKEN": "…", "ATLASSIAN_SITE_URL": "https://<site>.atlassian.net" }
+  "mcpServers": {
+    "atlassian": {
+      "command": "node",
+      "args": ["/absolute/path/to/atlassian-mcp/server.mjs"]
+    }
   }
 }
 ```
+
+Restart the client and ask "Check the Atlassian connection" (the `atlassian_whoami` tool). To let the AI make changes,
+set `ALLOW_WRITE_TOOLS=true` in `.env`; most clients ask you to approve each tool call.
+
+**ChatGPT and claude.ai in the browser** only connect to *remote* MCP servers over HTTPS. This server is local (stdio)
+only, so it can't be added there.
+
+### 3. Run it by hand (optional)
+
+```bash
+node server.mjs      # speaks MCP over stdio (Ctrl+C to stop; startup messages go to stderr)
+npm test
+```
+
+### In your own app
+
+`npm install https://github.com/bfr/atlassian-mcp/archive/refs/tags/vX.Y.Z.tar.gz` (a tagged release), then start
+`node_modules/atlassian-mcp/server.mjs` with an MCP stdio client and pass the settings as environment variables
+(values already in the environment win over `.env`).
 
 ## Security
 
