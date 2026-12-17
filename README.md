@@ -15,7 +15,7 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 |---|---|
 | `atlassian_whoami` | Check the connection: which account and site are used |
 | `jira_search` | Search issues with JQL (paged) |
-| `jira_find_issues` | Quick lookup by key prefix, bare number or title words; empty query = recently viewed |
+| `jira_find_issues` | Quick lookup by key prefix, bare number or title words; optional status category and "assigned to me" filters; empty query = recently viewed (or newest matching, with filters) |
 | `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments |
 | `jira_list_projects` | Projects you can see |
 | `jira_find_user` | Find people by name, to get the account id that JQL needs |

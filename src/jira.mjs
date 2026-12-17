@@ -234,49 +234,86 @@ export function registerJiraTools(tool, http, config, jira) {
     return [`${vals.length} of ${d.total ?? vals.length} project(s):`, ...vals.map((p) => `- ${p.key}: ${p.name}${p.projectTypeKey ? ` (${p.projectTypeKey})` : ''}`)].join('\n');
   });
 
+  // Status categories are the same on every Jira site, unlike status names.
+  const STATUS_FILTERS = {
+    todo: 'statusCategory = "To Do"',
+    in_progress: 'statusCategory = "In Progress"',
+    done: 'statusCategory = Done',
+    not_done: 'statusCategory != Done',
+  };
+
   tool('jira_find_issues', {
     title: 'Find issues by key or words',
     description: 'Quick lookup when the user doesn\'t know the exact key: matches key prefixes ("ABC-12"), bare numbers within a project ("1234"), '
-      + 'and words in the title. With an empty query, returns the user\'s recently viewed issues. For complex conditions use jira_search.',
+      + 'and words in the title, optionally only in a status category and/or assigned to the current user. With an empty query and no '
+      + 'filters, returns the user\'s recently viewed issues; with filters, the most recently updated matching issues. '
+      + 'For complex conditions use jira_search.',
     input: {
-      query: z.string().trim().max(200).default('').describe('Key, number or words from the title (empty = recently viewed)'),
+      query: z.string().trim().max(200).default('').describe('Key, number or words from the title (empty = recently viewed / filter only)'),
       project_key: projectKey.optional().describe('Only this project (recommended for bare numbers)'),
+      status: z.enum(['any', 'todo', 'in_progress', 'done', 'not_done']).default('any')
+        .describe('Status category: todo, in_progress, done, not_done (= todo or in progress), or any'),
+      assigned_to_me: z.boolean().default(false).describe('Only issues assigned to the current user'),
       max_results: limit(15, 50),
     },
-  }, async ({ query, project_key, max_results }) => {
+  }, async ({ query, project_key, status, assigned_to_me, max_results }) => {
     const P = project_key?.toUpperCase();
-    // P is validated by the projectKey schema, so it is safe inside JQL.
-    const scope = P ? `project = ${P}` : 'project is not EMPTY';
-    const picked = await http.get('/rest/api/3/issue/picker', { query, currentJQL: scope, showSubTasks: true });
-    const sections = picked?.sections || [];
-    const fromSearch = sections.filter((s) => s.id === 'cs').flatMap((s) => s.issues || []);
-    const fromHistory = sections.filter((s) => s.id !== 'cs').flatMap((s) => s.issues || []);
-    const seen = new Set();
-    // With a query, both sections only contain matches; recently viewed ones first.
-    let keys = [...fromHistory, ...(query ? fromSearch : [])]
-      .map((i) => i.key).filter((k) => /^[A-Z][A-Z0-9_]*-\d+$/.test(k || '') && !seen.has(k) && seen.add(k)).slice(0, max_results);
-    let how = query ? 'matches' : 'recently viewed';
-    const exact = keys.indexOf(query.toUpperCase());
-    if (exact > 0) keys.unshift(...keys.splice(exact, 1)); // an exact key match always comes first
+    // P is validated by the projectKey schema and the filters are fixed strings, so all of this is safe inside JQL.
+    const filters = [STATUS_FILTERS[status], assigned_to_me ? 'assignee = currentUser()' : null].filter(Boolean);
+    const scope = [P ? `project = ${P}` : 'project is not EMPTY', ...filters].join(' AND ');
+    const what = [P && `project ${P}`, status !== 'any' && `status ${status.replace('_', ' ')}`, assigned_to_me && 'assigned to me']
+      .filter(Boolean).join(', ');
+    let keys = [];
+    let how;
+
+    if (!query && filters.length) {
+      // Nothing to match, only filters: list the most recently updated matching issues.
+      const r = await searchAll(`${scope} ORDER BY updated DESC`, ['summary'], { max: max_results });
+      keys = r.issues.map((i) => i.key);
+      how = 'recently updated';
+    } else {
+      const picked = await http.get('/rest/api/3/issue/picker', { query, currentJQL: scope, showSubTasks: true });
+      const sections = picked?.sections || [];
+      const fromSearch = sections.filter((s) => s.id === 'cs').flatMap((s) => s.issues || []);
+      const fromHistory = sections.filter((s) => s.id !== 'cs').flatMap((s) => s.issues || []);
+      const seen = new Set();
+      // With a query, both sections only contain matches; recently viewed ones first.
+      // (The history section ignores filters; the final lookup below applies them again.)
+      keys = [...fromHistory, ...(query ? fromSearch : [])]
+        .map((i) => i.key).filter((k) => /^[A-Z][A-Z0-9_]*-\d+$/.test(k || '') && !seen.has(k) && seen.add(k));
+      how = query ? 'matches' : 'recently viewed';
+      const exact = keys.indexOf(query.toUpperCase());
+      if (exact > 0) keys.unshift(...keys.splice(exact, 1)); // an exact key match always comes first
+    }
+
+    // One more request for status/assignee (and to apply the filters to every key), keeping the order found above.
+    const spFields = await storyPointFields();
+    const lookup = async (list) => {
+      if (!list.length) return [];
+      const jql = [`key in (${list.join(', ')})`, ...filters].join(' AND ');
+      const { issues } = await searchAll(jql, [...LIST_FIELDS, ...spFields], { max: list.length });
+      const byKey = new Map(issues.map((i) => [i.key, i]));
+      return list.map((k) => byKey.get(k)).filter(Boolean).slice(0, max_results);
+    };
+    let ordered = await lookup(keys);
 
     // The picker matches the title as one phrase; for several words fall back to Jira's text search.
     const words = query.replace(/[+\-&|!(){}[\]^~*?\\:"/]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!keys.length && words && !/^[A-Za-z][A-Za-z0-9_]*-\d*$/.test(query)) {
+    if (!ordered.length && words && !/^[A-Za-z][A-Za-z0-9_]*-\d*$/.test(query)) {
       // Every word must appear in the title; words of 2+ letters also match as a prefix ("hakuv" -> "hakuvahti").
       const terms = words.split(' ').map((w) => `summary ~ ${jqlString(w.length >= 2 ? `${w}*` : w)}`).join(' AND ');
       const r = await searchAll(`${scope} AND ${terms} ORDER BY updated DESC`, ['summary'], { max: max_results });
-      keys = r.issues.map((i) => i.key);
+      ordered = await lookup(r.issues.map((i) => i.key));
       how = 'text search';
     }
-    if (!keys.length) return { text: query ? `No issues found for "${query}"${P ? ` in ${P}` : ''}.` : 'No recently viewed issues.', data: { issues: [] } };
-
-    // One more request for status/assignee, keeping the picker's order.
-    const spFields = await storyPointFields();
-    const { issues } = await searchAll(`key in (${keys.join(', ')})`, [...LIST_FIELDS, ...spFields], { max: keys.length });
-    const byKey = new Map(issues.map((i) => [i.key, i]));
-    const ordered = keys.map((k) => byKey.get(k)).filter(Boolean);
+    if (!ordered.length) {
+      return {
+        text: query ? `No issues found for "${query}"${what ? ` (${what})` : ''}.` : filters.length ? `No issues found (${what}).` : 'No recently viewed issues.',
+        data: { issues: [], source: how },
+      };
+    }
     return {
-      text: [`${ordered.length} issue(s) (${how}${P ? `, project ${P}` : ''}):`, ...ordered.map((i) => issueLine(i, spFields))].join('\n'),
+      text: [`${ordered.length} issue(s) (${how}${what ? `, ${what}` : ''}):`, ...ordered.map((i) => issueLine(i, spFields))].join('\n'),
       data: { issues: ordered.map((i) => issueData(i, spFields)), source: how },
     };
   });

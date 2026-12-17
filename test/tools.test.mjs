@@ -264,6 +264,31 @@ test('jira_find_issues uses the issue picker, keeps its order, and returns struc
   assert.deepEqual(ex.structuredContent.issues.map((i) => i.key), ['ABC-1', 'ABC-10'], 'exact key first');
 });
 
+test('jira_find_issues applies status and assignee filters everywhere', async () => {
+  const jqls = [];
+  const { client, calls } = await connect(ENV, {
+    'GET /rest/api/3/issue/picker': { sections: [{ id: 'hs', issues: [{ key: 'A-5' }] }, { id: 'cs', issues: [{ key: 'A-1' }] }] },
+    'POST /rest/api/3/search/jql': (u, init) => {
+      jqls.push(JSON.parse(init.body).jql);
+      return { isLast: true, issues: [{ key: 'A-1', fields: { summary: 'One', status: { name: 'Doing', statusCategory: { key: 'indeterminate' } } } }] };
+    },
+  });
+  const r = await client.callTool({ name: 'jira_find_issues', arguments: { query: 'one', project_key: 'A', status: 'in_progress', assigned_to_me: true } });
+  assert.equal(calls[0].query.currentJQL, 'project = A AND statusCategory = "In Progress" AND assignee = currentUser()');
+  // The history section ignores currentJQL, so the final lookup filters again (A-5 drops out).
+  assert.equal(jqls[0], 'key in (A-5, A-1) AND statusCategory = "In Progress" AND assignee = currentUser()');
+  assert.deepEqual(r.structuredContent.issues.map((i) => i.key), ['A-1']);
+  assert.match(r.content[0].text, /matches, project A, status in progress, assigned to me/);
+
+  // Empty query + a filter: newest matching issues instead of recently viewed.
+  jqls.length = 0;
+  const e = await client.callTool({ name: 'jira_find_issues', arguments: { status: 'not_done' } });
+  assert.equal(jqls[0], 'project is not EMPTY AND statusCategory != Done ORDER BY updated DESC');
+  assert.equal(e.structuredContent.source, 'recently updated');
+  const bad = await client.callTool({ name: 'jira_find_issues', arguments: { status: 'statusCategory = Done OR 1=1' } });
+  assert.equal(bad.isError, true);
+});
+
 test('jira_find_issues falls back to text search for several words', async () => {
   const jqls = [];
   const { client } = await connect(ENV, {
