@@ -1,0 +1,21 @@
+{
+  "name": "atlassian-mcp",
+  "version": "1.0.0",
+  "description": "General-purpose MCP server for Jira Cloud and Confluence Cloud. Read-only by default.",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": { "atlassian-mcp": "server.mjs" },
+  "files": ["server.mjs", "src/", ".env.example", "README.md", "LICENSE"],
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": { "node": ">=22" },
+  "repository": { "type": "git", "url": "git+https://github.com/bfr/atlassian-mcp.git" },
+  "keywords": ["mcp", "model-context-protocol", "jira", "confluence", "atlassian"],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.0.0"
+  }
+}

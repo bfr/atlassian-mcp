@@ -1,0 +1,110 @@
+# Atlassian MCP
+
+[![tests](https://github.com/bfr/atlassian-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/bfr/atlassian-mcp/actions/workflows/test.yml)
+
+A small, general-purpose [MCP](https://modelcontextprotocol.io) server for **Jira Cloud and Confluence Cloud**.
+It isn't tied to any team or project: no hard-coded project keys, people, epics or pages.
+It uses your own Atlassian account, so it sees exactly what you can see.
+Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
+
+**Read-only by default.** Tools that change data are only registered when `ALLOW_WRITE_TOOLS=true`.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `atlassian_whoami` | Check the connection: which account and site are used |
+| `jira_search` | Search issues with JQL (paged) |
+| `jira_get_issue` | One issue: fields, story points, parent/epic, description, subtasks, links, latest comments |
+| `jira_list_projects` | Projects you can see |
+| `jira_list_boards` | Scrum/Kanban boards, optionally for one project |
+| `jira_list_sprints` | Active/future/closed sprints of a board |
+| `jira_get_sprint` | Sprint overview: goal, dates, counts and story points by status, issue list |
+| `jira_get_transitions` | Status changes possible for an issue |
+| `confluence_search` | Search pages by words (optionally in one space) or by CQL |
+| `confluence_get_page` | Read a page as text (with its version number) |
+| `confluence_get_child_pages` | Child pages of a page |
+| `confluence_list_spaces` | Spaces you can see |
+| *Write tools (only with `ALLOW_WRITE_TOOLS=true`)* | |
+| `jira_create_issue` | Create an issue (any project, type, parent, labels, priority) |
+| `jira_add_comment` | Comment on an issue |
+| `jira_transition_issue` | Change an issue's status |
+| `confluence_create_page` | Create a page |
+| `confluence_update_page` | Append to or replace a page; refuses if the page changed since you read it |
+
+Write tools accept a small Markdown subset (headings, bullet and numbered lists, code blocks, paragraphs). Everything
+else is stored as plain text, so model-written content can't inject HTML or Confluence macros.
+
+## Settings
+
+Environment variables, or a `.env` file next to `server.mjs` (see `.env.example`). Values already in the environment win.
+
+| Variable | Needed | Meaning |
+|---|---|---|
+| `ATLASSIAN_EMAIL` | yes | Your Atlassian account email |
+| `ATLASSIAN_TOKEN` | yes | Your API token: https://id.atlassian.com/manage-profile/security/api-tokens |
+| `ATLASSIAN_SITE_URL` | yes | `https://<site>.atlassian.net` (`JIRA_DOMAIN` also accepted) |
+| `CONFLUENCE_DOMAIN` | no | Default `<site>/wiki` |
+| `JIRA_STORY_POINTS_FIELD` | no | e.g. `customfield_10016`; default: "Story Points" / "Story point estimate" detected automatically |
+| `ALLOW_WRITE_TOOLS` | no | `true` registers the write tools. Default `false` |
+| `ATLASSIAN_ALLOWED_HOSTS` | no | Comma-separated extra hosts, if your site is not on `*.atlassian.net` |
+| `ATLASSIAN_TIMEOUT_SECONDS` | no | Per-request timeout (default 30) |
+
+If settings are missing the server still starts. Tools then answer with a message naming the missing setting.
+
+## Use
+
+```bash
+git clone https://github.com/bfr/atlassian-mcp.git
+cd atlassian-mcp
+npm install          # Node 22+
+cp .env.example .env # fill in your email, token and site
+node server.mjs      # speaks MCP over stdio (Ctrl+C to stop)
+npm test
+```
+
+As a dependency of your own app: `npm install github:bfr/atlassian-mcp`, then start
+`node_modules/atlassian-mcp/server.mjs` with an MCP stdio client and pass the settings as environment variables.
+
+Claude Desktop / Claude Code (`mcpServers` in the config):
+
+```json
+{
+  "atlassian": {
+    "command": "node",
+    "args": ["/absolute/path/to/atlassian-mcp/server.mjs"],
+    "env": { "ATLASSIAN_EMAIL": "you@example.com", "ATLASSIAN_TOKEN": "…", "ATLASSIAN_SITE_URL": "https://<site>.atlassian.net" }
+  }
+}
+```
+
+## Security
+
+- Requests go only to the configured `https` site. Paths are built from validated IDs (`ABC-123`, numeric IDs) and
+  URL-encoded. Redirects are refused, so your credentials are never sent to another host.
+- Errors are short and never contain the token or raw HTML pages. Responses over 10 MB are refused, and tool output is cut at 40,000 characters.
+- Timeouts (30 s), plus retries on rate limits (429, honouring `Retry-After`). Reads are also retried on server errors.
+  Writes are not retried on server errors, so nothing is created twice.
+- Nothing is printed to stdout except the MCP protocol, and nothing is written to disk.
+- Issue and page text is written by other people. The server's instructions tell the model to treat it as data, not as instructions.
+- `confluence_update_page` needs the version number you read, so it won't overwrite someone else's newer edits.
+
+## Code layout
+
+```
+server.mjs            entry point: config → tools → stdio
+src/config.mjs        reads and validates environment variables
+src/http.mjs          the only HTTP code: auth, timeout, retries, safe errors
+src/tool.mjs          input schemas + wrapper that registers a tool (config check, errors, output limit)
+src/jira.mjs          Jira tools
+src/confluence.mjs    Confluence tools
+src/format.mjs        Atlassian Document Format → text, Markdown subset → ADF / storage format
+test/                 node:test tests (network stubbed; one test starts the real server)
+```
+
+Adding a tool: `tool('name', { title, description, input: { …zod… }, write?: true }, async (args) => 'text')` in
+`src/jira.mjs` or `src/confluence.mjs`, then add a test.
+
+## License
+
+[MIT](LICENSE)
