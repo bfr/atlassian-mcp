@@ -9,6 +9,11 @@ Plain Node.js (22+), two dependencies (MCP SDK, zod), no build step.
 
 **Read-only by default.** Tools that change data are only registered when `ALLOW_WRITE_TOOLS=true`.
 
+> ⚠ **Don't put this MCP online with a "stdio to HTTP" converter** (such as `supergateway` or `mcp-proxy`). Anyone who
+> reaches it would read, and with write tools change, Jira and Confluence **as you**. To share it with a team, use the
+> built-in [online mode](#online-mode-shared-server), where every person connects with their own key and the server
+> stores none.
+
 **Requirements:** Node.js 22+, a Jira/Confluence **Cloud** site (`https://<site>.atlassian.net`), and your own
 [Atlassian API token](https://id.atlassian.com/manage-profile/security/api-tokens).
 
@@ -136,8 +141,55 @@ only, so it can't be added there.
 
 ```bash
 node server.mjs      # speaks MCP over stdio (Ctrl+C to stop; startup messages go to stderr)
+node server.mjs --http   # online mode, see below
 npm test
 ```
+
+### Online mode (shared server)
+
+For AI tools that connect to a web address instead of starting a program: Claude custom connectors (claude.ai,
+Desktop, Code), GitHub Copilot in VS Code, Microsoft Copilot Studio. ChatGPT is not supported (it only allows
+OAuth sign-in or no lock at all).
+
+**How it stays safe:** the server keeps **no** Atlassian token. Every person's key is their own Atlassian email and API
+token, sent with each request, so each person sees and changes only what Jira already allows them, and Jira's history
+shows who did what. Without a valid key it can do nothing.
+
+Start it (on the server; only the site and optional settings, **no** `ATLASSIAN_EMAIL`/`ATLASSIAN_TOKEN`, or it refuses to start):
+
+```bash
+ATLASSIAN_SITE_URL=https://your-site.atlassian.net node server.mjs --http            # http://127.0.0.1:3333/mcp
+ATLASSIAN_SITE_URL=… node server.mjs --http --host 0.0.0.0 --port 443 \
+  --tls-cert cert.pem --tls-key key.pem                                               # directly on HTTPS
+```
+
+It listens on 127.0.0.1 unless told otherwise, and on any other address only with HTTPS (`--tls-cert` and `--tls-key`):
+the key is a password. Alternatively keep 127.0.0.1 and put an HTTPS reverse proxy or tunnel in front.
+`ALLOW_WRITE_TOOLS=true` adds the write tools; then **the AI tool, not this server, decides whether changes need the
+person's approval**, so check its settings.
+
+Each person adds the connection **themselves**, with the address (`https://<server>/mcp`) and the header
+
+```
+Authorization: Bearer you@example.com:your-atlassian-api-token
+```
+
+- **Claude** (Settings → Connectors → Add custom connector): put it under *Request headers*. Claude Code:
+  `claude mcp add --transport http atlassian https://<server>/mcp --header "Authorization: Bearer you@example.com:token"`.
+- **GitHub Copilot in VS Code** (`.vscode/mcp.json`), which asks for the key once and stores it securely:
+  ```json
+  { "inputs": [{ "id": "atlassian-key", "type": "promptString", "password": true,
+                 "description": "Your Atlassian email:API token" }],
+    "servers": { "atlassian": { "type": "http", "url": "https://<server>/mcp",
+                                "headers": { "Authorization": "Bearer ${input:atlassian-key}" } } } }
+  ```
+- **Microsoft Copilot Studio** (add an MCP server → API key): header name `Authorization`, value `Bearer you@example.com:token`.
+
+> ⚠ **Never share one person's key.** An organisation-wide connector in Claude, or a Copilot Studio agent whose builder
+> entered their own key, lets everyone act as that one person. Each user must connect with their own key.
+
+The host can see the keys passing through their server (HTTPS only protects them from outsiders), so run it only
+where people trust the host, and check your organisation's rules for connecting Jira to AI services.
 
 ### In your own app
 
@@ -155,11 +207,17 @@ npm test
 - Nothing is printed to stdout except the MCP protocol, and nothing is written to disk.
 - Issue and page text is written by other people. The server's instructions tell the model to treat it as data, not as instructions.
 - `confluence_update_page` needs the version number you read, so it won't overwrite someone else's newer edits.
+- Online mode (`--http`): no stored credentials (it refuses to start if `ATLASSIAN_EMAIL`/`ATLASSIAN_TOKEN` are set);
+  each request carries its caller's key and gets a fresh server, so nothing is shared between people. The site comes
+  only from the server's settings, never from a request. Only `POST /mcp`; requests without a valid key get 401 and
+  never reach Atlassian; bodies over 1 MB are refused; HTTPS is required on any address but 127.0.0.1. Keys, emails
+  and request contents are never logged.
 
 ## Code layout
 
 ```
-server.mjs            entry point: config → tools → stdio
+server.mjs            entry point: config → tools → stdio (or --http)
+src/http-server.mjs   online mode: per-request key check, one fresh server per request
 scripts/check.mjs     npm run check: starts the server and calls atlassian_whoami (real connection test)
 src/config.mjs        reads and validates environment variables
 src/http.mjs          the only HTTP code: auth, timeout, retries, safe errors

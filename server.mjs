@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Atlassian MCP server: general Jira + Confluence Cloud tools over stdio.
+// Atlassian MCP server: general Jira + Confluence Cloud tools over stdio (default), or online with --http, where every
+// person connects with their own Atlassian email and token as the key (src/http-server.mjs).
 // Read-only unless ALLOW_WRITE_TOOLS=true. See README.md.
 //
 // stdout is reserved for the MCP protocol: never console.log here; diagnostics go to stderr.
@@ -15,9 +16,10 @@ import { createJira, registerJiraTools } from './src/jira.mjs';
 import { registerAgileTools } from './src/agile.mjs';
 import { registerReportTools } from './src/reports.mjs';
 import { registerConfluenceTools } from './src/confluence.mjs';
+import { startHttpServer, AUTH_HINT } from './src/http-server.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const VERSION = '1.4.0';
+export const VERSION = '1.5.0';
 
 const INSTRUCTIONS = `Tools for Jira and Confluence Cloud.
 - Issue keys look like ABC-123; use jira_search with JQL for lists, jira_get_issue for details.
@@ -29,9 +31,9 @@ const INSTRUCTIONS = `Tools for Jira and Confluence Cloud.
 - Write tools (create/update/comment/transition) change real data: confirm with the user before using them.`;
 
 /** Build a configured (not yet connected) MCP server. `fetchImpl` lets tests stub the network. */
-export function createServer(env = process.env, { fetchImpl, sleep, log = (m) => process.stderr.write(`${m}\n`) } = {}) {
+export function createServer(env = process.env, { fetchImpl, sleep, authHint, log = (m) => process.stderr.write(`${m}\n`) } = {}) {
   const config = loadConfig(env);
-  const common = { email: config.email, token: config.token, timeoutMs: config.timeoutMs, fetchImpl, sleep };
+  const common = { email: config.email, token: config.token, timeoutMs: config.timeoutMs, fetchImpl, sleep, authHint };
   const jiraHttp = config.jiraBase ? createClient({ ...common, baseUrl: config.jiraBase, service: 'Jira' }) : null;
   const confluenceHttp = config.confluenceBase ? createClient({ ...common, baseUrl: config.confluenceBase, service: 'Confluence' }) : null;
 
@@ -56,6 +58,9 @@ async function main() {
     }
   }
 
+  const args = parseArgs(process.argv.slice(2));
+  if (args.http) return startOnline(args);
+
   const { server, config, tools } = createServer(process.env);
   if (!config.ok) {
     process.stderr.write(`Atlassian MCP is not fully configured: ${config.problems.join('; ')}\n`
@@ -69,13 +74,45 @@ async function main() {
   process.on('SIGTERM', shutdown);
 }
 
+/** Command-line options: --http [--host 127.0.0.1] [--port 3333] [--tls-cert file --tls-key file]. */
+export function parseArgs(argv) {
+  const out = { http: false, host: '127.0.0.1', port: 3333 };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i], next = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      return argv[++i];
+    };
+    if (a === '--http') out.http = true;
+    else if (a === '--host') out.host = next();
+    else if (a === '--port') out.port = Number(next());
+    else if (a === '--tls-cert') out.tlsCert = next();
+    else if (a === '--tls-key') out.tlsKey = next();
+    else throw new Error(`Unknown option ${a} (options: --http, --host, --port, --tls-cert, --tls-key)`);
+  }
+  return out;
+}
+
+async function startOnline(args) {
+  const log = (m) => process.stderr.write(`${m}\n`);
+  const { web, address, config } = await startHttpServer({
+    env: process.env, host: args.host, port: args.port, tlsCert: args.tlsCert, tlsKey: args.tlsKey, log,
+    makeServer: (env) => createServer(env, { authHint: AUTH_HINT, log }),
+  });
+  log(`Atlassian MCP ${VERSION} online at ${address} for ${config.jiraBase} (${config.allowWrite ? 'write tools ENABLED' : 'read-only'}).`);
+  log('Each person connects with the header "Authorization: Bearer <their Atlassian email>:<their API token>". The server stores no token.');
+  const shutdown = () => web.close(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
 // Run main() only when started directly (also via an npm bin symlink), not when imported by tests.
 const startedDirectly = (() => {
   try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; }
 })();
 if (startedDirectly) {
   main().catch((e) => {
-    process.stderr.write(`Atlassian MCP failed to start: ${e?.stack || e}\n`);
+    // Our own setting problems are explained plainly; anything else with its stack trace.
+    process.stderr.write(`Atlassian MCP failed to start: ${/^(Online mode not started|Unknown option|--)/.test(e?.message) ? e.message : e?.stack || e}\n`);
     process.exit(1);
   });
 }

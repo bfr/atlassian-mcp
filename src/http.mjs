@@ -16,7 +16,7 @@ const MAX_RETRY_WAIT_MS = 30000;
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Short, plain-language description of a failed response. */
-export function describeError(status, bodyText, service) {
+export function describeError(status, bodyText, service, authHint) {
   let detail = '';
   try {
     const j = JSON.parse(bodyText);
@@ -34,7 +34,7 @@ export function describeError(status, bodyText, service) {
   detail = detail.replace(/\s+/g, ' ').slice(0, 400);
   const hint = {
     400: 'the request was not accepted',
-    401: 'Atlassian rejected the credentials - check ATLASSIAN_EMAIL and ATLASSIAN_TOKEN (tokens expire)',
+    401: authHint || 'Atlassian rejected the credentials - check ATLASSIAN_EMAIL and ATLASSIAN_TOKEN (tokens expire)',
     403: 'no permission - your Atlassian account cannot access this',
     404: 'not found, or your account cannot see it',
     409: 'conflict - it was changed by someone else; fetch it again and retry',
@@ -56,7 +56,7 @@ function retryDelayMs(res, attempt) {
  * @param {string} o.baseUrl e.g. https://x.atlassian.net or https://x.atlassian.net/wiki
  * @param {string} o.service "Jira" or "Confluence", used in error messages
  */
-export function createClient({ baseUrl, email, token, service, timeoutMs = 30000, maxRetries = 3, fetchImpl = globalThis.fetch, sleep = defaultSleep }) {
+export function createClient({ baseUrl, email, token, service, authHint, timeoutMs = 30000, maxRetries = 3, fetchImpl = globalThis.fetch, sleep = defaultSleep }) {
   const base = new URL(baseUrl);
   const basePath = base.pathname.replace(/\/+$/, '');
   const authHeader = 'Basic ' + Buffer.from(`${email}:${token}`).toString('base64');
@@ -122,7 +122,7 @@ export function createClient({ baseUrl, email, token, service, timeoutMs = 30000
       const text = await res.text();
       if (text.length > MAX_RESPONSE_BYTES) throw new AtlassianError(`${service} response is too large - ask for fewer results`);
 
-      if (!res.ok) throw new AtlassianError(describeError(res.status, text, service), { status: res.status });
+      if (!res.ok) throw new AtlassianError(describeError(res.status, text, service, authHint), { status: res.status });
       if (!text) return null;
       try {
         return JSON.parse(text);

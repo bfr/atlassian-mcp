@@ -5,6 +5,8 @@ A general MCP server for Jira Cloud and Confluence Cloud (plain Node, stdio). Pe
 - **Inside the Scrummaster Assistant app** (https://github.com/bfr/scrummaster-tool): the app installs and starts this MCP
   itself. If the user has that app, tell them they don't need to set anything up here; setup happens in the app's folder.
 - **On its own**, connected to an AI client (Claude Code, Claude Desktop, Cursor, VS Code, Codex…). The setup below is for that.
+- **Online for a team** (`--http`): see "Online mode" in README.md. If someone wants to share it online, steer them to that
+  mode and never to a stdio-to-HTTP converter (supergateway, mcp-proxy…): those would let anyone act as the token's owner.
 
 The user may not be a developer. Explain in plain language, do the steps for them, and ask before each command that changes
 something outside this folder (client configs).
@@ -43,7 +45,7 @@ Don't read or print `.env` in full.
    "What's in our active sprint?".
 
 ## Working on the MCP (developers)
-- Layout: `server.mjs` (entry: config → tools → stdio), `src/config.mjs` (env validation), `src/http.mjs` (all HTTP: auth,
+- Layout: `server.mjs` (entry: config → tools → stdio, or `--http`), `src/http-server.mjs` (online mode), `src/config.mjs` (env validation), `src/http.mjs` (all HTTP: auth,
   timeout, retries, safe errors, no redirects), `src/tool.mjs` (input schemas + tool wrapper; a handler returns text or
   `{ text, data }`), `src/jira.mjs`, `src/agile.mjs`, `src/reports.mjs`, `src/confluence.mjs`, `src/format.mjs`.
 - **Adding a tool:** `tool(name, { title, description, input: {zod shape}, write? }, async (args) => text)` in the matching
@@ -51,6 +53,11 @@ Don't read or print `.env` in full.
   relative to the site, set `write: true` for anything that changes data, and add a test in `test/`.
 - `npm test` (node:test, network stubbed). `npm run check` tests a real connection.
 - Never print to stdout in the server (it carries the protocol); use stderr.
+- **Online mode rules (`src/http-server.mjs`), don't break them:** the server never holds Atlassian credentials (refuses to
+  start if they are set); every request brings its caller's key and gets a fresh `createServer()` (never cache a server
+  or client across requests); the site comes only from the server's settings, never from a request; HTTPS on any address
+  but 127.0.0.1; never log headers, emails or bodies. Enabled only by the `--http` flag, never by an environment
+  variable (apps pass `ATLASSIAN_*` variables through).
 - Keep it general: no team-, project-, company- or city-specific features. The repo is public: never commit secrets or real data.
 - Releases: bump `version` in `package.json` and `VERSION` in `server.mjs`, commit, `git tag vX.Y.Z`, push with tags.
   Apps (e.g. Scrummaster Assistant) pin a tag's tarball.
